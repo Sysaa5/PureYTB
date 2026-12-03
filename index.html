@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html>
+<html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>OBS 纯净 YouTube 播放器</title>
+    <title>OBS 纯净 YouTube 直播播放器</title>
     <style>
         /* 彻底清除所有边距和滚动条 */
         * {
@@ -22,26 +22,194 @@
             border: none;
             display: block;
         }
+        #hint {
+            position: absolute;
+            inset: 0;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            box-sizing: border-box;
+            padding: 24px;
+            background: #1e1e1e;
+            color: #ccc;
+            font-family: "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+            font-size: 20px;
+            line-height: 2;
+            text-align: center;
+        }
+        #hint code {
+            color: #fff;
+            font-size: 17px;
+            word-break: break-all;
+        }
     </style>
 </head>
 <body>
+    <iframe id="player" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>
+    <div id="hint"></div>
+
     <script>
-        // 1. 从 URL 中获取 v= 参数（例如：?v=dQw4w9WgXcQ）
-        const params = new URLSearchParams(window.location.search);
-        let videoId = params.get('v');
+    (function () {
+        'use strict';
 
-        // --- 【可选】如果你想固定播放某个视频，懒得每次加参数 ---
-        // 把下面这行的注释去掉（删除前面的 //），并把 YOUR_VIDEO_ID 换成你的视频 ID
-        // if (!videoId) videoId = 'YOUR_VIDEO_ID_HERE';
+        // 控制服务端口，需与 server.js 一致（也可以在地址后加 ?port=8766）
+        var CONTROL_PORT = 8765;
 
-        if (videoId) {
-            // 构建嵌入链接（autoplay=1 自动播放，rel=0 不显示关联视频，modestbranding 简约LOGO）
-            const src = `https://www.youtube.com/embed/${videoId}?autoplay=1&mute=0&controls=1&rel=0&modestbranding=1&iv_load_policy=3`;
-            document.body.innerHTML = `<iframe src="${src}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen></iframe>`;
-        } else {
-            // 如果忘记加参数，页面会显示提示（在OBS里会显示黑底白字方便调试）
-            document.body.innerHTML = `<div style="display:flex;justify-content:center;align-items:center;height:100%;color:#ccc;font-family:sans-serif;font-size:20px;background:#1e1e1e;text-align:center;padding:20px;">⚠️ 请在 OBS 的 URL 末尾加上 <br> <b style="color:#fff;">?v=视频ID</b></div>`;
+        var params = new URLSearchParams(location.search);
+        var port = Number(params.get('port')) || CONTROL_PORT;
+
+        // 页面由控制服务提供 => 同源直连；直接用 file:// 打开 => 连本机控制服务
+        var API = /^https?:$/.test(location.protocol) ? '' : 'http://127.0.0.1:' + port;
+
+        var frame = document.getElementById('player');
+        var hint = document.getElementById('hint');
+
+        var currentId = null;       // 当前播放的视频 ID
+        var hintTimer = null;
+        var es = null;
+        var connected = false;
+
+        var PLACEHOLDER = '⚠️ 还没有指定直播目标<br>' +
+            '在命令行执行 <code>ytl &lt;直播链接&gt;</code> 即可开始播放<br>' +
+            '<span style="color:#888;font-size:16px">（也可以在本页地址后加 ?v=视频ID 直接固定播放）</span>';
+
+        function embedUrl(id) {
+            // autoplay=1 自动播放，rel=0 不显示关联视频，modestbranding 简约 LOGO
+            return 'https://www.youtube.com/embed/' + id +
+                '?autoplay=1&mute=0&controls=1&rel=0&modestbranding=1&iv_load_policy=3';
         }
+
+        function escapeHtml(s) {
+            return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+                return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+            });
+        }
+
+        function showHint(html) {
+            hint.innerHTML = html;
+            hint.style.display = 'flex';
+        }
+
+        function hideHint() {
+            hint.style.display = 'none';
+            hint.innerHTML = '';
+        }
+
+        function stopPlayer() {
+            if (currentId !== null) {
+                currentId = null;
+                frame.removeAttribute('src');
+                frame.src = 'about:blank';
+            }
+        }
+
+        function apply(state) {
+            if (!state) return;
+            if (hintTimer) {
+                clearTimeout(hintTimer);
+                hintTimer = null;
+            }
+
+            if (state.id) {
+                if (state.id !== currentId) {
+                    currentId = state.id;
+                    frame.src = embedUrl(state.id);
+                }
+                hideHint();
+                return;
+            }
+
+            if (state.kind === 'channel') {
+                stopPlayer();
+                showHint('⏳ 已绑定频道，等待直播开始…<br><code>' +
+                    escapeHtml(state.channelUrl || '') + '</code>' +
+                    (state.note ? '<br><span style="color:#888;font-size:16px">' + escapeHtml(state.note) + '</span>' : ''));
+                return;
+            }
+
+            stopPlayer();
+            showHint(PLACEHOLDER);
+        }
+
+        // ---------- 静态模式：地址里带 ?v= / ?url= 时直接播放 ----------
+        function idFromText(raw) {
+            var s = String(raw || '').trim();
+            if (/^[A-Za-z0-9_-]{11}$/.test(s)) return s;
+            var m = s.match(/(?:[?&]v=|\/live\/|\/embed\/|\/shorts\/|youtu\.be\/)([A-Za-z0-9_-]{11})/i);
+            return m ? m[1] : null;
+        }
+
+        var inline = params.get('v') || params.get('id') || params.get('url') || params.get('live');
+        var inlineId = inline ? idFromText(inline) : null;
+        if (inlineId) {
+            apply({ id: inlineId, kind: 'video' });
+        } else {
+            // 稍等一下控制服务的状态，避免闪一下提示
+            hintTimer = setTimeout(function () { apply({ id: null, kind: 'none' }); }, 900);
+        }
+
+        // ---------- 连接控制服务（有服务就以服务为准，可实时换台） ----------
+        function dropEventSource() {
+            if (es) {
+                try { es.close(); } catch (e) { /* ignore */ }
+            }
+            es = null;
+        }
+
+        function subscribe() {
+            if (es) return;
+            var source;
+            try {
+                source = new EventSource(API + '/api/events');
+            } catch (e) {
+                setTimeout(connect, 3000);
+                return;
+            }
+            es = source;
+            source.onmessage = function (ev) {
+                try {
+                    var msg = JSON.parse(ev.data);
+                    if (msg && msg.type === 'target') apply(msg.state);
+                } catch (e) { /* 忽略坏消息 */ }
+            };
+            source.onopen = function () { connected = true; };
+            source.onerror = function () {
+                // EventSource 自己会重连；只有彻底关闭（readyState=2）时才重建
+                connected = false;
+                if (es === source && source.readyState === 2) {
+                    dropEventSource();
+                    setTimeout(connect, 3000);
+                }
+            };
+        }
+
+        function connect() {
+            if (connected || es) return;
+            fetch(API + '/api/state', { cache: 'no-store' })
+                .then(function (r) {
+                    if (!r.ok) throw new Error('bad status ' + r.status);
+                    return r.json();
+                })
+                .then(function (state) {
+                    connected = true;
+                    apply(state);
+                    subscribe();
+                })
+                .catch(function () {
+                    connected = false;
+                    setTimeout(connect, 3000);
+                });
+        }
+
+        connect();
+
+        // 极少数情况下 SSE 卡住不重连，兜底重建
+        setInterval(function () {
+            if (connected) return;
+            dropEventSource();
+            connect();
+        }, 15000);
+    })();
     </script>
 </body>
 </html>
