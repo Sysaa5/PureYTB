@@ -3,6 +3,7 @@
 
 /**
  * PureYTB 命令行控制
+ *   ytl live <链接>   自动适配 OBS 并调用 B 站脚本开播
  *   ytl <链接或ID>    切换直播目标
  *   ytl status        查看当前目标
  *   ytl off           关闭画面
@@ -13,6 +14,9 @@
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const OBS = require('./lib/obs');
+const Live = require('./lib/live');
+const YT = require('./lib/yt');
 
 // Windows 控制台默认代码页不是 UTF-8 时，中文会变成乱码；直接 node ctrl.js 运行时也修一下
 if (process.platform === 'win32' && process.stdout.isTTY && !process.env.PUREYTB_SKIP_CHCP) {
@@ -32,18 +36,32 @@ const APP_NAME = 'PureYTB';
 const argv = process.argv.slice(2);
 
 let port = Number(process.env.PUREYTB_PORT || 8765);
+let preview = false;
+let direction;
 const args = [];
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === '--port' || a === '-p') {
-    port = Number(argv[++i]) || port;
+    port = Number(argv[++i]);
   } else if (a.startsWith('--port=')) {
-    port = Number(a.slice(7)) || port;
+    port = Number(a.slice(7));
+  } else if (a === '--preview') {
+    preview = true;
+  } else if (a === '--portrait' || a === '--landscape') {
+    if (direction) {
+      console.error('只能指定一个方向。');
+      process.exit(1);
+    }
+    direction = a === '--portrait' ? '竖屏' : '横屏';
   } else if (a === '--help' || a === '-h') {
-    args.push('help');
+    args.unshift('help');
   } else {
     args.push(a);
   }
+}
+if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  console.error('请提供有效的端口号（1 到 65535）。');
+  process.exit(1);
 }
 const BASE = `http://127.0.0.1:${port}`;
 const CMD = (args[0] || '').toLowerCase();
@@ -81,9 +99,12 @@ function usage() {
   say(`PureYTB 控制命令行
 
 用法:
-  ytl <直播链接或视频ID>    切换 OBS 里的直播画面
+  ytl live <链接或ID>       启动 OBS、适配横竖屏并调用 B 站脚本开播
+  ytl live <链接> --preview 在 OBS 排练，绝不发起开播
+  ytl <直播链接或视频ID>    只换源，推流时自动适配方向，不会开播
+  ytl check                 检查已打开的 OBS 和 B 站开播脚本
   ytl status                查看当前播放目标
-  ytl off                   关闭画面（黑屏）
+  ytl off                   清空播放器（不会停推或下播）
   ytl serve                 前台启动控制服务（Ctrl+C 结束）
   ytl shutdown              停止后台控制服务
   ytl open                  浏览器打开预览
@@ -98,13 +119,15 @@ function usage() {
   @频道名
 
 示例:
+  ytl live https://www.youtube.com/live/aBcDeFgHiJk
   ytl https://www.youtube.com/live/aBcDeFgHiJk
   ytl aBcDeFgHiJk
   ytl @somechannel/live
   ytl off
   ytl --port 8766 status
 
-可选: 用环境变量 PUREYTB_PORT 或 --port 指定端口（默认 8765，需与 OBS 浏览器源地址一致）。
+方向识别失败时，单场链接可加 --portrait（竖屏）或 --landscape（横屏）。
+用环境变量 PUREYTB_PORT 或 --port 指定端口（默认 8765，需与 OBS 浏览器源地址一致）。
 `);
 }
 
@@ -180,31 +203,69 @@ async function ensureServer() {
 
 // ---------------------------------------------------------------- 命令
 
-async function cmdSet(targetParts) {
+async function setPlayer(input, probe) {
+  const body = probe ? JSON.stringify({ target: input, probe }) : input;
+  const r = await api('/api/target', { method: 'POST', body, timeout: 20000 });
+  if (r.status !== 200 || !r.json?.ok) {
+    throw new Error(`切换失败: ${r.json?.error || r.text || r.status}`);
+  }
+  const state = r.json.state;
+  if (probe && state.id !== probe.id) throw new Error('解析目标已改变，请重试。');
+  printState(state);
+  return state;
+}
+
+async function cmdSet(targetParts, live = false) {
+  if (live && (targetParts.length !== 1 || (targetParts[0].startsWith('--') && !YT.ID_RE.test(targetParts[0])))) {
+    throw new Error('用法：ytl live <链接或ID> [--preview] [--portrait | --landscape]。含特殊字符的链接请加双引号。');
+  }
   const input = targetParts.join(' ').trim();
-  if (!input) {
-    usage();
-    process.exit(1);
-  }
-  await ensureServer();
-  say(`→ 正在切换: ${input}`);
-  let r;
+  const target = YT.parseTarget(input);
+  if (!target) throw new Error('请提供有效的 YouTube 链接、视频 ID 或频道。');
+  const up = await ensureServer();
+  let obs;
   try {
-    r = await api('/api/target', { method: 'POST', body: input, timeout: 20000 });
-  } catch (e) {
-    err(`✖ 请求控制服务失败: ${e.message}`);
-    process.exit(1);
+    obs = !live && typeof WebSocket === 'undefined' ? null : await OBS.open();
+    const active = obs && (await obs.call('GetStreamStatus')).outputActive;
+    if (active && preview) throw new Error('OBS 正在推流，已取消预览，避免影响直播。');
+    if (!live && !active) {
+      await setPlayer(input);
+      say('✔ 已切换播放器，未发起开播。');
+      return;
+    }
+    if (!up.playback) throw new Error('请先执行 ytl shutdown 关闭旧版服务，再重新执行此命令。');
+    say(direction ? `使用指定方向「${direction}」。` : '正在识别 YouTube 视频尺寸…');
+    const probe = await Live.probeVideo(target, direction);
+    if (probe.width) say(`原视频 ${probe.width}×${probe.height}（${probe.direction}）`);
+    let state;
+    if (!obs) {
+      state = await setPlayer(input, probe);
+      obs = await OBS.open({ start: true, say });
+    }
+    await Live.run({
+      call: obs.call, api, say, base: BASE, direction: probe.direction, active,
+      mode: preview ? 'preview' : live ? 'live' : 'switch',
+      select: () => state || setPlayer(input, probe),
+    });
+  } finally {
+    obs?.close();
   }
-  if (r.status !== 200 || !r.json || !r.json.ok) {
-    err(`✖ 切换失败: ${(r.json && r.json.error) || r.text || r.status}`);
-    process.exit(1);
+}
+
+async function cmdCheck() {
+  const obs = await OBS.open();
+  if (!obs) throw new Error('OBS 未连接。请先打开 OBS，或用 ytl live <链接> --preview 启动预览。');
+  try {
+    const { call } = obs;
+    const { outputActive } = await call('GetStreamStatus');
+    say(`✔ OBS 已连接，${outputActive ? '正在推流' : '未推流'}。`);
+    await Live.inspect(call, BASE);
+    say('✔ 「转播」场景的横屏、竖屏浏览器源已就绪。');
+    await Live.checkBridge(call);
+    say('✔ B 站开播热键已注册。');
+  } finally {
+    obs.close();
   }
-  const s = r.json.state;
-  say('✔ 已切换');
-  say('');
-  printState(s);
-  say('');
-  say('OBS 不需要任何操作，画面会自动换台。');
 }
 
 async function cmdStatus() {
@@ -234,7 +295,7 @@ async function cmdOff() {
     return;
   }
   await api('/api/off');
-  say('✔ 已关闭画面（黑屏，等待新的目标）');
+  say('✔ 已清空播放目标。此命令不会停止推流或下播。');
 }
 
 function cmdServe() {
@@ -288,6 +349,10 @@ async function cmdOpen() {
       case 'status':
       case 'st':
         return await cmdStatus();
+      case 'live':
+        return await cmdSet(args.slice(1), true);
+      case 'check':
+        return await cmdCheck();
       case 'off':
       case 'clear':
       case 'blank':

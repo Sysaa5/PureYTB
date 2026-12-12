@@ -16,6 +16,8 @@ const INLINE_SCRIPT = HTML.match(/<script>([\s\S]*?)<\/script>/)[1];
 
 function makeFrame() {
   return {
+    cloneNode: makeFrame,
+    parentNode: { insertBefore() {} },
     _src: '',
     style: {},
     get src() {
@@ -35,12 +37,14 @@ function makeHint() {
 }
 
 /**
- * @param {{ protocol?: string, search?: string, state?: object|null, fetchFails?: boolean }} opts
+ * @param {{ protocol?: string, search?: string, state?: object|null, fetchFails?: boolean, obs?: boolean }} opts
  */
 function boot(opts = {}) {
   const frame = makeFrame();
   const hint = makeHint();
   const sources = [];
+  const players = [];
+  const reports = [];
   const state = opts.state === undefined ? { kind: 'video', id: 'AAAAAAAAAAA' } : opts.state;
 
   class FakeEventSource {
@@ -69,17 +73,34 @@ function boot(opts = {}) {
     setTimeout: () => 0,
     clearTimeout: () => {},
     setInterval: () => 0,
-    document: { getElementById: (id) => (id === 'player' ? frame : hint) },
-    location: { protocol: opts.protocol || 'http:', search: opts.search || '' },
+    document: {
+      getElementById: (id) => (id === 'player' ? frame : hint),
+      createElement: () => ({}), head: { appendChild() {} },
+    },
+    window: {
+      obsstudio: opts.obs ? {} : null, innerWidth: 1080, innerHeight: 1920,
+      YT: { Player: class {
+        constructor(el, { events }) {
+          this.frame = el;
+          this.events = events;
+          players.push(this);
+        }
+        getPlayerState() { return 1; }
+        getVideoUrl() { return this.frame.src; }
+        destroy() { this.destroyed = true; }
+      } },
+    },
+    location: { protocol: opts.protocol || 'http:', origin: 'http://127.0.0.1:8765', search: opts.search || '' },
     EventSource: FakeEventSource,
-    fetch: async () => {
+    fetch: async (url, init) => {
+      if (url === '/api/playback') reports.push(JSON.parse(init.body));
       if (opts.fetchFails) throw new Error('ECONNREFUSED');
       return { ok: true, status: 200, json: async () => state };
     },
   };
   vm.createContext(sandbox);
   vm.runInContext(INLINE_SCRIPT, sandbox);
-  return { frame, hint, sources, sandbox };
+  return { frame, hint, sources, sandbox, players, reports };
 }
 
 const tick = () => new Promise((r) => setImmediate(r));
@@ -93,6 +114,27 @@ test('连上控制服务后，按服务端状态加载视频', async () => {
   assert.strictEqual(hint.style.display, 'none');
   assert.strictEqual(sources.length, 1, '应该建立一条 SSE 连接');
   assert.strictEqual(sources[0].url, '/api/events');
+  assert.doesNotMatch(frame.src, /enablejsapi/);
+});
+
+test('OBS 回执只确认当前视频和当前切换，忽略旧播放器的迟到事件', async () => {
+  const { players, reports, sources } = boot({ obs: true, state: { id: 'AAAAAAAAAAA', updatedAt: 'first' } });
+  await tick();
+  const first = players[0];
+  assert.match(first.frame.src, /enablejsapi=1/);
+  first.events.onStateChange({ target: first, data: 1 });
+  assert.deepEqual(reports[0], { id: 'AAAAAAAAAAA', updatedAt: 'first', playing: true, size: '1080x1920', error: 0 });
+  sources[0].emit({ id: 'BBBBBBBBBBB', updatedAt: 'second' });
+  assert.ok(first.destroyed);
+  first.events.onStateChange({ target: first, data: 1 });
+  assert.equal(reports.length, 1);
+  const next = players[1];
+  next.events.onError({ target: next, data: 150 });
+  assert.equal(reports[1].error, 150);
+  assert.equal(reports[1].updatedAt, 'second');
+  next.getVideoUrl = () => 'https://youtu.be/AAAAAAAAAAA';
+  next.events.onStateChange({ target: next, data: 1 });
+  assert.equal(reports[2].playing, false);
 });
 
 test('收到 SSE 消息立即换台', async () => {

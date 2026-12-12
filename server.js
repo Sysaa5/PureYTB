@@ -46,6 +46,8 @@ const EMPTY_STATE = {
 
 let state = loadState();
 const sseClients = new Set();
+// 只存放当前目标的 OBS 播放回执，不持久化，也不提供任何推流接口。
+const playback = new Map();
 let ticking = false;
 
 // ---------------------------------------------------------------- 状态
@@ -69,6 +71,7 @@ function saveState() {
 }
 
 function applyState(patch) {
+  playback.clear();
   state = { ...state, ...patch, updatedAt: new Date().toISOString() };
   saveState();
   broadcast({ type: 'target', state });
@@ -107,8 +110,16 @@ async function setTarget(rawInput) {
     };
   }
 
+  // 命令行已从 yt-dlp 得到准确的 ID 和元数据，避免频道二次解析到另一场直播。
+  const probe = rawInput?.probe;
+  const known = typeof probe?.id === 'string' && YT.ID_RE.test(probe.id) &&
+    (target.kind === 'channel' || probe.id === target.id);
+  const info = known ? {
+    title: typeof probe.title === 'string' ? probe.title : null,
+    author: typeof probe.channel === 'string' ? probe.channel : null,
+  } : null;
   if (target.kind === 'video') {
-    const meta = await YT.fetchVideoMeta(target.id);
+    const meta = info || await YT.fetchVideoMeta(target.id);
     const next = applyState({
       kind: 'video',
       id: target.id,
@@ -126,12 +137,12 @@ async function setTarget(rawInput) {
   }
 
   // 频道：解析当前直播
-  const resolved = await YT.resolveChannelLive(target.channelUrl);
+  const resolved = known ? { ok: true, id: probe.id } : await YT.resolveChannelLive(target.channelUrl);
   let note = null;
   if (!resolved.ok) note = resolved.reason || '解析失败';
   else if (!resolved.id) note = '该频道当前没有直播，开播后会自动切过去';
 
-  const meta = resolved.id ? await YT.fetchVideoMeta(resolved.id) : null;
+  const meta = info || (resolved.id ? await YT.fetchVideoMeta(resolved.id) : null);
   const next = applyState({
     kind: 'channel',
     id: resolved.id || null,
@@ -159,15 +170,17 @@ async function tickFollow() {
   if (ticking) return;
   if (state.kind !== 'channel' || !state.channelUrl || !state.follow) return;
   ticking = true;
+  const original = state;
   try {
     const r = await YT.resolveChannelLive(state.channelUrl, { timeout: 15000 });
-    if (!r.ok) return;
+    if (!r.ok || original !== state) return;
     if (r.id === state.id) {
       if (r.id && !state.live) applyState({ live: true, note: null });
       return;
     }
     if (r.id) {
       const meta = await YT.fetchVideoMeta(r.id, { timeout: 4000 });
+      if (original !== state) return;
       applyState({
         id: r.id,
         live: true,
@@ -225,7 +238,7 @@ function bodyToInput(text) {
   if (s.startsWith('{')) {
     try {
       const j = JSON.parse(s);
-      return j.target ?? j.url ?? j.v ?? j.id ?? '';
+      return j;
     } catch {
       return s;
     }
@@ -298,11 +311,27 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p === '/api/health') {
-      return sendJson(res, 200, { ok: true, app: APP_NAME, port: PORT, targets: sseClients.size });
+      return sendJson(res, 200, { ok: true, app: APP_NAME, port: PORT, targets: sseClients.size, playback: true });
     }
 
     if (p === '/api/state') {
       return sendJson(res, 200, state);
+    }
+
+    if (p === '/api/playback') {
+      if (req.method === 'POST') {
+        if (req.headers.origin !== `http://${HOST}:${PORT}`) return sendJson(res, 403, { ok: false });
+        const report = JSON.parse(await readBody(req, 1024));
+        if (state.id && report.id === state.id && report.updatedAt === state.updatedAt &&
+            ['1920x1080', '1080x1920'].includes(report.size)) {
+          playback.set(report.size, { playing: report.playing === true, error: Number(report.error) || 0, at: Date.now() });
+        }
+      }
+      const report = playback.get(url.searchParams.get('size'));
+      return sendJson(res, 200, {
+        id: state.id, updatedAt: state.updatedAt,
+        ...(report && Date.now() - report.at < 3000 ? report : {}),
+      });
     }
 
     if (p === '/api/events') {

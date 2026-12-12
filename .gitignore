@@ -2,6 +2,7 @@
 state.json
 server.log
 node_modules/
+__pycache__/
 
 # 系统垃圾
 Thumbs.db

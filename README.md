@@ -12,7 +12,40 @@ ytl https://www.youtube.com/live/xxxxxxxxxxx     ← 命令行切台
 OBS 浏览器源 http://127.0.0.1:8765/   ← 地址永远不变，画面当场换掉
 ```
 
-## 快速开始
+## 一条命令开播到 B 站
+
+在本机的 PowerShell 或 CMD 中执行。把示例里的 ID 换成实际视频 ID，也可以用完整链接。链接含有 `&` 时请加双引号。
+
+```bat
+ytl live "https://www.youtube.com/live/xxxxxxxxxxx"
+```
+
+首次开播会启动本地播放器，通过 `yt-dlp` 识别尺寸，打开或复用 OBS，切到「转播」场景并选择对应的浏览器源。OBS 内的 YouTube 播放器确认正在播放后，才会调用 B 站脚本的「开始直播并复制推流码」。终端看到 OBS 正在发送数据后才报告推流成功。B 站脚本会像手动点击时一样把推流码写入剪贴板。
+
+| 用途 | 命令 |
+| --- | --- |
+| 开播 | `ytl live 视频ID` |
+| 直播中换源 | `ytl 新视频ID` |
+| 只预演画面和分辨率 | `ytl live 视频ID --preview` |
+| 检查已经打开的 OBS 和脚本 | `ytl check` |
+| 指定单场方向，跳过自动识别 | `ytl live 视频ID --portrait` 或 `ytl live 视频ID --landscape` |
+| 直播中手动指定方向 | `ytl 新视频ID --portrait` 或 `ytl 新视频ID --landscape` |
+
+- **开播前**，横屏使用 1920×1080，竖屏使用 1080×1920。预演也会实际调整 OBS 的画布、输出和源，但不会开播。OBS 改画布时会按自身规则调整其他场景的布局。
+- **直播中**，换方向会把新画面等比居中放进现有画布，空白处留黑。不会停推或重开直播间。再次输入 `ytl live` 也只换源。若必须换成另一种输出分辨率，先在 OBS 和 B 站结束本次直播，再执行 `ytl live`。
+- **普通预览**，未推流时 `ytl 视频ID` 只切播放器，不启动 OBS。只有显式的 `ytl live` 可以开播。普通视频、可播放的回放也能作为单场输入，请确认链接。频道形式如 `ytl live "@频道名/live"` 要求当前有直播，后续后台频道跟随只更新播放器。
+- **下播**，仍用原有的 B 站脚本和 OBS 控制，确认两边都已停止。`ytl off` 仅清空播放器，`ytl shutdown` 仅停止本地服务。
+
+### 本机联动配置
+
+联动使用 Windows、Node.js 22+、PATH 中的 `yt-dlp` 和 OBS WebSocket 5。无需安装 npm 包。
+
+1. OBS 里保留「转播」场景下的两个浏览器源，分别命名为「横屏」（1920×1080）和「竖屏」（1080×1920）。两者都使用 `http://127.0.0.1:8765/`，勾选「关闭源时关闭浏览器」。字幕等其他源不会被命令开关。
+2. 在「工具 → WebSocket 服务器设置」启用服务器和身份验证。命令只连接本机，从 OBS 的配置读端口和密码。默认查找 `Program Files` 下的 `obs` 或 `obs-studio`。安装在其他位置时可用 `PUREYTB_OBS_EXE` 指定 `obs64.exe`。开启管理员模式时，启动可能需要确认 Windows 权限提示。
+3. 在「工具 → 脚本」加载 `bilibili_live_multi.py`，确认账号已登录，有有效分区和开播平台。首次在 OBS 关闭时执行 `ytl live` 会自动备份当前场景集合，并在脚本列表末尾加入本目录的 `pureytb_obs.py`。也可以手动按此顺序加载。该脚本复用 B 站脚本的开播按钮，仅在调用期间启用自动填码和推流，不改原脚本的偏好。
+4. 用 `ytl live 视频ID --preview` 检查画面，再用 `ytl check` 检查脚本。若提示热键不存在，先确认登录、分区、平台，再重载 `pureytb_obs.py`。若提示旧版服务，执行一次 `ytl shutdown`。提示已触发脚本但未确认推流时，请先检查 OBS 和 B 站的实际状态，避免重复申请。
+
+## 只使用播放器
 
 需要 Node.js 18+（用到内置 `fetch`）。
 
@@ -38,7 +71,7 @@ OBS 浏览器源 http://127.0.0.1:8765/   ← 地址永远不变，画面当场�
 ```
 ytl <直播链接或视频ID>     切换 OBS 里的画面
 ytl status                 查看当前播的是什么
-ytl off                    关闭画面（黑屏）
+ytl off                    清空播放目标，不停推
 ytl serve                  前台启动控制服务（Ctrl+C 结束）
 ytl shutdown               停止后台控制服务
 ytl open                   用浏览器打开预览
@@ -136,6 +169,9 @@ ctrl.js         命令行入口（ytl 的实际实现）
 ytl.cmd         命令行包装（chcp 65001）
 serve.cmd       双击启动控制服务
 lib/yt.js       链接解析 / 频道直播解析 / 标题查询
+lib/obs.js      OBS WebSocket 连接、启动和脚本注册
+lib/live.js     识别尺寸、调整场景、检查播放状态和推流状态
+pureytb_obs.py  在 OBS 内调用已加载的 B 站脚本
 test/           单元测试（node --test test/*.test.js）
 state.json      运行状态（记录当前播什么，自动生成，不入库）
 server.log      后台服务的日志（自动生成，不入库）
@@ -152,6 +188,7 @@ server.log      后台服务的日志（自动生成，不入库）
 | `GET /api/events` | SSE 事件流，`{"type":"target","state":{...}}` |
 | `GET /api/resolve?q=...` | 只解析不切换，用来调试 |
 | `GET /api/health` | 存活检查 |
+| `GET /api/playback?size=1080x1920` | 当前目标的 OBS 播放回执，3 秒过期 |
 
 只监听 `127.0.0.1`，不会暴露到局域网。
 
@@ -159,4 +196,5 @@ server.log      后台服务的日志（自动生成，不入库）
 
 ```bat
 node --test test/*.test.js
+python -B test/bridge_test.py
 ```

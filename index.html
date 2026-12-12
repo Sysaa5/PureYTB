@@ -68,6 +68,10 @@
         var hintTimer = null;
         var es = null;
         var connected = false;
+        var monitor = typeof window !== 'undefined' && window.obsstudio && location.protocol === 'http:';
+        var player = null;
+        var updatedAt = null;
+        var playbackError = 0;
 
         var PLACEHOLDER = '⚠️ 还没有指定直播目标<br>' +
             '在命令行执行 <code>ytl &lt;直播链接&gt;</code> 即可开始播放<br>' +
@@ -76,7 +80,46 @@
         function embedUrl(id) {
             // autoplay=1 自动播放，rel=0 不显示关联视频，modestbranding 简约 LOGO
             return 'https://www.youtube.com/embed/' + id +
-                '?autoplay=1&mute=0&controls=1&rel=0&modestbranding=1&iv_load_policy=3';
+                '?autoplay=1&mute=0&controls=1&rel=0&modestbranding=1&iv_load_policy=3' +
+                (monitor ? '&enablejsapi=1&origin=' + encodeURIComponent(location.origin) : '');
+        }
+
+        // 仅由 OBS 里的实际播放器回报状态，普通浏览器预览不参与开播判断。
+        function reportPlayback() {
+            if (!player || !currentId || !updatedAt) return;
+            var playing = player.getPlayerState && player.getPlayerState() === 1 &&
+                idFromText(player.getVideoUrl()) === currentId;
+            fetch('/api/playback', {
+                method: 'POST',
+                body: JSON.stringify({
+                    id: currentId, updatedAt: updatedAt, playing: !!playing, error: playbackError,
+                    size: window.innerWidth + 'x' + window.innerHeight
+                })
+            }).catch(function () {});
+        }
+
+        function observePlayer() {
+            if (!monitor || player || !currentId || !window.YT || !window.YT.Player) return;
+            player = new window.YT.Player(frame, { events: {
+                onError: function (event) {
+                    if (event.target !== player) return;
+                    playbackError = event.data;
+                    reportPlayback();
+                },
+                onStateChange: function (event) {
+                    if (event.target !== player) return;
+                    if (event.data === 1) playbackError = 0;
+                    reportPlayback();
+                }
+            } });
+        }
+
+        if (monitor) {
+            window.onYouTubeIframeAPIReady = observePlayer;
+            var script = document.createElement('script');
+            script.src = 'https://www.youtube.com/iframe_api';
+            document.head.appendChild(script);
+            setInterval(reportPlayback, 1000);
         }
 
         function escapeHtml(s) {
@@ -96,6 +139,17 @@
         }
 
         function stopPlayer() {
+            if (player) {
+                // 旧实例的事件不能被当成下一场直播的播放回执。
+                var old = player;
+                player = null;
+                var replacement = frame.cloneNode(false);
+                replacement.removeAttribute('src');
+                frame.parentNode.insertBefore(replacement, frame);
+                old.destroy();
+                frame = replacement;
+            }
+            playbackError = 0;
             if (currentId !== null) {
                 currentId = null;
                 frame.removeAttribute('src');
@@ -105,6 +159,7 @@
 
         function apply(state) {
             if (!state) return;
+            updatedAt = state.updatedAt;
             if (hintTimer) {
                 clearTimeout(hintTimer);
                 hintTimer = null;
@@ -112,8 +167,10 @@
 
             if (state.id) {
                 if (state.id !== currentId) {
+                    if (player) stopPlayer();
                     currentId = state.id;
                     frame.src = embedUrl(state.id);
+                    observePlayer();
                 }
                 hideHint();
                 return;
