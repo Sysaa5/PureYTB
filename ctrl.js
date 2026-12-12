@@ -40,6 +40,7 @@ const argv = process.argv.slice(2);
 let port = Number(process.env.PUREYTB_PORT || 8765);
 let preview = false;
 let direction;
+let cookiesFromBrowser;
 const args = [];
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
@@ -49,6 +50,14 @@ for (let i = 0; i < argv.length; i++) {
     port = Number(a.slice(7));
   } else if (a === '--preview') {
     preview = true;
+  } else if (a.toLowerCase() === '--cookies-from-browser') {
+    if (argv[++i]?.toLowerCase() !== 'firefox') {
+      console.error('请指定 Firefox，例如 --cookies-from-browser firefox。');
+      process.exit(1);
+    }
+    cookiesFromBrowser = 'firefox';
+  } else if (a.toLowerCase() === '--no-cookies-from-browser') {
+    cookiesFromBrowser = '';
   } else if (a === '--portrait' || a === '--landscape') {
     if (direction) {
       console.error('只能指定一个方向。');
@@ -131,6 +140,7 @@ function usage() {
   ytl --port 8766 status
 
 方向识别失败时，单场链接可加 --portrait（竖屏）或 --landscape（横屏）。
+识别尺寸时可加 --cookies-from-browser firefox 使用 Firefox 登录态，或加 --no-cookies-from-browser 禁用。
 用环境变量 PUREYTB_PORT 或 --port 指定端口（默认 8765，需与 OBS 浏览器源地址一致）。
 `);
 }
@@ -239,7 +249,7 @@ async function cmdSet(targetParts, live = false) {
     }
     if (!up.playback) throw new Error('请先执行 ytl shutdown 关闭旧版服务，再重新执行此命令。');
     say(direction ? `使用指定方向「${direction}」。` : '正在识别 YouTube 视频尺寸…');
-    const probe = await Live.probeVideo(target, direction);
+    const probe = await Live.probeVideo(target, direction, { say, cookiesFromBrowser });
     if (probe.width) say(`原视频 ${probe.width}×${probe.height}（${probe.direction}）`);
     let state;
     if (!obs) {
@@ -301,7 +311,7 @@ async function clearPlayer() {
 }
 
 async function cmdStop() {
-  if (args.length !== 1 || preview || direction) throw new Error('关播请单独使用 ytl stop。');
+  if (args.length !== 1 || preview || direction || cookiesFromBrowser !== undefined) throw new Error('关播请单独使用 ytl stop。');
   const obs = await OBS.open();
   if (!obs) throw new Error('无法连接 OBS，未能确认下播，请检查 OBS 和 B 站直播间。');
   try {

@@ -5,6 +5,8 @@ node_modules/
 __pycache__/
 .ytl-stop.json
 .ytl-stop.tmp
+.ytl-proxy
+.ytl-cookies-from-browser
 
 # 系统垃圾
 Thumbs.db

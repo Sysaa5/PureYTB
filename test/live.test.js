@@ -126,6 +126,101 @@ test('手动指定单场方向无需连接 YouTube', async () => {
   assert.deepEqual(probe, { id: target.id, direction: '竖屏' });
 });
 
+function withProxy(t, value) {
+  const original = process.env.PUREYTB_PROXY;
+  process.env.PUREYTB_PROXY = value;
+  t.after(() => {
+    if (original === undefined) delete process.env.PUREYTB_PROXY;
+    else process.env.PUREYTB_PROXY = original;
+  });
+}
+
+const video = { kind: 'video', id: target.id, watchUrl: 'https://www.youtube.com/watch?v=' + target.id };
+const result = { stdout: JSON.stringify({ id: video.id, width: 1080, height: 1920 }) };
+
+test('Firefox 登录态和代理一起传给 yt-dlp，不导出 Cookie', async t => {
+  withProxy(t, '127.0.0.1:7897');
+  await probeVideo(video, null, {
+    cookiesFromBrowser: 'Firefox',
+    async execute(exe, args) {
+      assert.ok(args.includes('--proxy'));
+      assert.equal(args[args.indexOf('--cookies-from-browser') + 1], 'firefox');
+      assert.equal(args[args.indexOf('--encoding') + 1], 'utf-8');
+      assert.ok(!args.includes('--cookies'));
+      return result;
+    },
+  });
+});
+
+test('可单次禁用浏览器登录态，登录验证错误给出可操作的提示', async t => {
+  withProxy(t, 'system');
+  for (const browser of ['', 'firefox']) {
+    await assert.rejects(probeVideo(video, null, {
+      cookiesFromBrowser: browser,
+      async execute(exe, args) {
+        assert.equal(args.includes('--cookies-from-browser'), !!browser);
+        throw Object.assign(new Error(), { stderr: 'ERROR: [youtube] Sign in to confirm you’re not a bot.' });
+      },
+    }), browser ? /Firefox 中登录/ : /--cookies-from-browser firefox/);
+  }
+});
+
+test('显式代理传给 yt-dlp，连接重置时仅重试一次', async t => {
+  withProxy(t, '127.0.0.1:7897');
+  const calls = [];
+  const data = await probeVideo(video, null, {
+    async execute(exe, args) {
+      calls.push([exe, args]);
+      if (calls.length === 1) throw Object.assign(new Error(), { stderr: 'ERROR: Connection reset by peer' });
+      return result;
+    },
+  });
+  assert.equal(calls.length, 2);
+  for (const [exe, args] of calls) {
+    assert.equal(exe, 'yt-dlp');
+    assert.ok(args.includes('--proxy'));
+    assert.equal(new URL(args[args.indexOf('--proxy') + 1]).origin, 'http://127.0.0.1:7897');
+    assert.equal(args.at(-1), video.watchUrl);
+  }
+  assert.equal(data.direction, '竖屏');
+});
+
+test('system 保留 yt-dlp 默认代理设置', async t => {
+  withProxy(t, 'system');
+  await probeVideo(video, null, {
+    async execute(exe, args) {
+      assert.ok(!args.includes('--proxy'));
+      return result;
+    },
+  });
+});
+
+test('不可播放时显示具体原因，不重试，也不泄露代理凭据', async t => {
+  withProxy(t, 'http://user:secret@127.0.0.1:7897');
+  let attempts = 0;
+  const messages = [];
+  await assert.rejects(probeVideo(video, null, {
+    say: s => messages.push(s),
+    async execute() {
+      attempts++;
+      throw Object.assign(new Error('secret'), {
+        stderr: 'WARNING: warning\nERROR: Video unavailable http://user:secret@127.0.0.1:7897\n',
+      });
+    },
+  }), error => {
+    assert.match(error.message, /Video unavailable/);
+    assert.doesNotMatch([...messages, error.message].join(' '), /secret/);
+    return true;
+  });
+  assert.equal(attempts, 1);
+});
+
+test('代理配置不合法时给出提示，手动指定方向仍可用', async t => {
+  withProxy(t, 'http://:wrong');
+  await assert.rejects(probeVideo(video), /代理地址无效/);
+  assert.equal((await probeVideo(video, '横屏')).direction, '横屏');
+});
+
 test('未连接时返回离线错误，不递归关闭 WebSocket', { skip: typeof WebSocket === 'undefined' }, async () => {
   await assert.rejects(connect({ port: 1 }), { code: 'OFFLINE' });
 });

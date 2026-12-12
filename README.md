@@ -49,6 +49,16 @@ ytl stop
 3. 在「工具 → 脚本」加载 `bilibili_live_multi.py`，确认账号已登录，有有效分区和开播平台。首次在 OBS 关闭时执行 `ytl live` 会自动备份当前场景集合，并在脚本列表末尾加入本目录的 `pureytb_obs.py`。也可以手动按此顺序加载。该脚本复用 B 站脚本的开播按钮，仅在调用期间启用自动填码和推流，不改原脚本的偏好。
 4. 用 `ytl live 视频ID --preview` 检查画面，再用 `ytl check` 检查开播和关播热键。若提示热键不存在，先确认登录、分区、平台，再重载 `pureytb_obs.py`。若提示旧版服务，执行一次 `ytl shutdown`。提示已触发脚本但未确认推流时，请先检查 OBS 和 B 站的实际状态，避免重复申请。
 
+### yt-dlp 代理和 Firefox 登录态
+
+如果识别尺寸需要代理，在 `ytl.cmd` 同目录的 `.ytl-proxy` 文件里写一行 `http://127.0.0.1:7897`。该文件仅在本机使用，下一次命令立即生效。也可以在 PowerShell 中设置 `$env:PUREYTB_PROXY = "http://127.0.0.1:7897"` 覆盖文件，设为 `"system"` 恢复 yt-dlp 默认行为。
+
+这项设置只用于 yt-dlp 查询视频信息，不改变系统、OBS 或 B 站脚本的网络设置。终端会显示所选代理，超时、连接重置等错误会自动重试一次。单场视频可用 `ytl live 视频ID --preview --portrait` 或 `--landscape` 跳过识别。
+
+如果 YouTube 要求登录验证，可先在 Firefox 登录 YouTube，再执行 `ytl live 视频ID --preview --cookies-from-browser firefox`。在 `ytl.cmd` 同目录的 `.ytl-cookies-from-browser` 中写入一行 `firefox`，即可让本机后续的尺寸识别默认使用该选项。加 `--no-cookies-from-browser` 可单次禁用，删除该配置文件可取消默认设置。
+
+配置文件只存浏览器名称，已加入 Git 忽略列表。yt-dlp 直接读取浏览器登录态，PureYTB 不导出 Cookie，也不会把 Firefox 登录态同步到 OBS 浏览器源。
+
 ## 只使用播放器
 
 需要 Node.js 18+（用到内置 `fetch`）。
