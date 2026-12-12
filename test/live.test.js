@@ -2,39 +2,49 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { run, probeVideo } = require('../lib/live');
 const { connect } = require('../lib/obs');
 
 const base = 'http://127.0.0.1:8765';
 const target = { id: 'AAAAAAAAAAA', updatedAt: '2026-12-12' };
-const hotkey = 'pureytb.bilibili.start';
+const hotkey = 'pureytb.bilibili.start.v2';
 
 function fixture(options = {}) {
   const calls = [];
+  const name = options.name || '转播';
+  const horizontalName = options.horizontal || '横屏';
+  const verticalName = options.vertical || '竖屏';
   const items = [
-    { sourceName: '横屏', sceneItemId: 23, sceneItemEnabled: false },
-    { sourceName: '竖屏', sceneItemId: 25, sceneItemEnabled: true },
+    { sourceName: horizontalName, sceneItemId: 23, sceneItemEnabled: false },
+    { sourceName: verticalName, sceneItemId: 25, sceneItemEnabled: true },
     { sourceName: '字幕', sceneItemId: 29, sceneItemEnabled: true },
   ];
   let video = { baseWidth: 1080, baseHeight: 1920, outputWidth: 1080, outputHeight: 1920 };
   let active = !!options.active;
-  let scene = options.scene || '转播';
+  let scene = options.scene || name;
   let selected = 0;
   const call = async (type, data) => {
     calls.push({ type, data });
     switch (type) {
       case 'GetStreamStatus': return { outputActive: active, outputBytes: active ? 3000 : 0 };
-      case 'GetHotkeyList': return { hotkeys: options.noBridge ? [] : [hotkey] };
-      case 'GetSceneItemList': return { sceneItems: items };
+      case 'GetHotkeyList': return { hotkeys: options.noBridge ? [] : [options.legacy ? 'pureytb.bilibili.start' : hotkey] };
+      case 'GetSceneList': return { scenes: [{ sceneName: name }], currentProgramSceneName: scene };
+      case 'GetSceneItemList':
+        assert.equal(data.sceneName, name);
+        return { sceneItems: items };
       case 'GetCurrentProgramScene': return { currentProgramSceneName: scene };
       case 'SetCurrentProgramScene': scene = data.sceneName; return {};
       case 'GetVideoSettings': return video;
       case 'SetVideoSettings': video = data; return {};
       case 'GetInputSettings': {
-        const horizontal = data.inputName === '横屏';
+        const horizontal = data.inputName === horizontalName;
         return {
           inputKind: 'browser_source',
-          inputSettings: { width: horizontal ? 1920 : 1080, height: horizontal ? 1080 : 1920, url: options.url || base + '/' },
+          inputSettings: { width: horizontal ? 1920 : 1080, height: horizontal ? 1080 : 1920,
+            url: data.inputName === '字幕' ? 'http://127.0.0.1:8766/' : options.url || base + '/' },
         };
       }
       case 'SetSceneItemTransform': return {};
@@ -44,6 +54,7 @@ function fixture(options = {}) {
       case 'GetSceneItemEnabled': return { sceneItemEnabled: !options.hidden };
       case 'TriggerHotkeyByName':
         assert.equal(data.hotkeyName, hotkey);
+        assert.equal(JSON.parse(fs.readFileSync(options.file, 'utf8')).sceneName, name);
         assert.equal(selected, 1);
         active = true;
         return {};
@@ -52,7 +63,7 @@ function fixture(options = {}) {
   };
   return {
     request: {
-      call, base, active, mode: 'live', say() {}, direction: '横屏',
+      call, base, active, mode: 'live', say() {}, direction: '横屏', file: options.file,
       select() { selected++; return target; },
       api(route) {
         assert.equal(route, '/api/playback?size=1920x1080');
@@ -64,13 +75,30 @@ function fixture(options = {}) {
   };
 }
 
-test('首次开播适配输出、切到转播、确认播放后只调用一次 B 站脚本', async () => {
-  const f = fixture({ scene: '转场' });
+function startFile(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pureytb-start-'));
+  t.after(() => fs.rmdirSync(dir));
+  return path.join(dir, 'start.json');
+}
+
+test('首次开播适配输出、切到转播、确认播放后只调用一次 B 站脚本', async t => {
+  const f = fixture({ scene: '转场', file: startFile(t) });
   await run(f.request);
   assert.deepEqual(f.requests('SetVideoSettings'), [{ baseWidth: 1920, baseHeight: 1080, outputWidth: 1920, outputHeight: 1080 }]);
   assert.deepEqual(f.requests('SetCurrentProgramScene'), [{ sceneName: '转播' }]);
   assert.deepEqual(f.items.map(i => i.sceneItemEnabled), [true, false, true]);
   assert.deepEqual(f.requests('TriggerHotkeyByName'), [{ hotkeyName: hotkey }]);
+});
+
+test('另一台电脑的自定义场景及源名贯穿开播流程', async t => {
+  const f = fixture({ name: 'Scene 2', scene: '准备中', horizontal: 'Browser 1', vertical: 'Browser 2', file: startFile(t) });
+  await run(f.request);
+  for (const action of ['SetCurrentProgramScene', 'SetSceneItemTransform', 'SetSceneItemEnabled', 'GetSceneItemEnabled']) {
+    assert.ok(f.requests(action).length > 0);
+    assert.ok(f.requests(action).every(r => r.sceneName === 'Scene 2'));
+  }
+  assert.deepEqual(f.items.map(i => i.sceneItemEnabled), [true, false, true]);
+  assert.equal(f.requests('TriggerHotkeyByName').length, 1);
 });
 
 for (const mode of ['switch', 'live']) {
@@ -99,6 +127,7 @@ for (const [name, options, request, reason] of [
   ['正在播其他场景', { active: true, scene: '随便直播' }, {}, /其他场景/],
   ['识别过程中停推', {}, { active: true }, /推流已停止/],
   ['缺少热键', { noBridge: true }, {}, /未找到/],
+  ['自定义场景仍加载旧脚本', { name: '我的场景', legacy: true }, {}, /重载/],
   ['源地址不一致', { url: 'http://127.0.0.1:8766/' }, {}, /浏览器源/],
 ]) {
   test(name + '时保留旧目标', async () => {
@@ -114,8 +143,8 @@ for (const [name, options, reason] of [
   ['另一个命令已换台', { report: { updatedAt: 'later' } }, /目标已改变/],
   ['源被手动隐藏', { hidden: true }, /隐藏/],
 ]) {
-  test(name + '时取消开播', async () => {
-    const f = fixture(options);
+  test(name + '时取消开播', async t => {
+    const f = fixture({ ...options, file: startFile(t) });
     await assert.rejects(run(f.request), reason);
     assert.equal(f.requests('TriggerHotkeyByName').length, 0);
   });

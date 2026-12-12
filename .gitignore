@@ -5,6 +5,7 @@ node_modules/
 __pycache__/
 .ytl-stop.json
 .ytl-stop.tmp
+.ytl-start.json
 .ytl-proxy
 .ytl-cookies-from-browser
 

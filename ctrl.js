@@ -17,7 +17,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const OBS = require('./lib/obs');
 const Live = require('./lib/live');
-const { stop, checkStopBridge } = require('./lib/stop');
+const { stop } = require('./lib/stop');
+const { inspect } = require('./lib/scene');
+const { bridgeHotkey } = require('./lib/bridge');
 const YT = require('./lib/yt');
 
 // Windows 控制台默认代码页不是 UTF-8 时，中文会变成乱码；直接 node ctrl.js 运行时也修一下
@@ -142,6 +144,7 @@ function usage() {
 方向识别失败时，单场链接可加 --portrait（竖屏）或 --landscape（横屏）。
 识别尺寸时可加 --cookies-from-browser firefox 使用 Firefox 登录态，或加 --no-cookies-from-browser 禁用。
 用环境变量 PUREYTB_PORT 或 --port 指定端口（默认 8765，需与 OBS 浏览器源地址一致）。
+自动按地址和尺寸匹配 OBS 浏览器源。多个场景匹配时，可设置 PUREYTB_SCENE 指定场景名。
 `);
 }
 
@@ -251,15 +254,11 @@ async function cmdSet(targetParts, live = false) {
     say(direction ? `使用指定方向「${direction}」。` : '正在识别 YouTube 视频尺寸…');
     const probe = await Live.probeVideo(target, direction, { say, cookiesFromBrowser });
     if (probe.width) say(`原视频 ${probe.width}×${probe.height}（${probe.direction}）`);
-    let state;
-    if (!obs) {
-      state = await setPlayer(input, probe);
-      obs = await OBS.open({ start: true, say });
-    }
+    if (!obs) obs = await OBS.open({ start: true, say });
     await Live.run({
       call: obs.call, api, say, base: BASE, direction: probe.direction, active,
       mode: preview ? 'preview' : live ? 'live' : 'switch',
-      select: () => state || setPlayer(input, probe),
+      select: () => setPlayer(input, probe),
     });
   } finally {
     obs?.close();
@@ -273,10 +272,10 @@ async function cmdCheck() {
     const { call } = obs;
     const { outputActive } = await call('GetStreamStatus');
     say(`✔ OBS 已连接，${outputActive ? '正在推流' : '未推流'}。`);
-    await Live.inspect(call, BASE);
-    say('✔ 「转播」场景的横屏、竖屏浏览器源已就绪。');
-    await Live.checkBridge(call);
-    await checkStopBridge(call);
+    const { sceneName, sources } = await inspect(call, BASE);
+    say(`✔ 场景「${sceneName}」，横屏源「${sources.横屏.sourceName}」，竖屏源「${sources.竖屏.sourceName}」。`);
+    await bridgeHotkey(call, 'start', sceneName);
+    await bridgeHotkey(call, 'stop', sceneName);
     say('✔ B 站开播、关播热键均已注册。');
   } finally {
     obs.close();
@@ -316,7 +315,7 @@ async function cmdStop() {
   if (!obs) throw new Error('无法连接 OBS，未能确认下播，请检查 OBS 和 B 站直播间。');
   try {
     await stop({
-      call: obs.call, say,
+      call: obs.call, base: BASE, say,
       async clear() {
         if (await health(1200)) return clearPlayer();
         // 控制服务可能已先退出，清掉保存的频道跟随状态，避免下次重启恢复播放。

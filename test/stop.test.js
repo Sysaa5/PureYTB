@@ -7,7 +7,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { stop } = require('../lib/stop');
 
-const hotkey = 'pureytb.bilibili.stop';
+const hotkey = 'pureytb.bilibili.stop.v2';
+const base = 'http://127.0.0.1:8765';
 
 function fixture(t, options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pureytb-test-'));
@@ -17,11 +18,19 @@ function fixture(t, options = {}) {
     fs.rmdirSync(dir);
   });
   const events = [];
+  const name = options.name || '转播';
   let active = options.active ?? true;
   const call = async (type, data) => {
     switch (type) {
       case 'GetHotkeyList': return { hotkeys: options.missing ? [] : [hotkey] };
-      case 'GetCurrentProgramScene': return { currentProgramSceneName: options.scene || '转播' };
+      case 'GetSceneList': return { scenes: [{ sceneName: name }] };
+      case 'GetSceneItemList': return { sceneItems: [{ sourceName: 'wide' }, { sourceName: 'tall' }] };
+      case 'GetInputSettings': return {
+        inputKind: 'browser_source', inputSettings: {
+          url: base, width: data.inputName === 'wide' ? 1920 : 1080, height: data.inputName === 'wide' ? 1080 : 1920,
+        },
+      };
+      case 'GetCurrentProgramScene': return { currentProgramSceneName: options.scene || name };
       case 'GetStreamStatus': return options.unknown ? {} : { outputActive: active };
       case 'StopStream':
         events.push('stop');
@@ -33,6 +42,7 @@ function fixture(t, options = {}) {
         assert.equal(data.hotkeyName, hotkey);
         const request = JSON.parse(fs.readFileSync(file, 'utf8'));
         assert.ok(request.id && request.expires > Date.now() / 1000);
+        assert.equal(request.sceneName, name);
         events.push('room');
         active = !!options.restart;
         if (options.stale) request.id = 'other';
@@ -42,12 +52,12 @@ function fixture(t, options = {}) {
       default: throw new Error('意外请求 ' + type);
     }
   };
-  const run = () => stop({ call, file, say() {}, clear() { events.push('clear'); } });
+  const run = () => stop({ call, base, file, say() {}, clear() { events.push('clear'); } });
   return { run, events, file };
 }
 
 test('先停推，收到本次 B 站关播确认后才清空播放器', async t => {
-  const f = fixture(t);
+  const f = fixture(t, { name: 'YouTube Live' });
   await f.run();
   assert.deepEqual(f.events, ['stop', 'room', 'clear']);
   assert.ok(!fs.existsSync(f.file));
@@ -61,7 +71,7 @@ test('OBS 已停推时仍检查房间，重复执行不会再次停推', async t
 });
 
 for (const [name, options, reason, expected] of [
-  ['缺少关播热键', { missing: true }, /未找到关播热键/, []],
+  ['缺少关播热键', { missing: true }, /未找到.*关播热键/, []],
   ['其他场景', { scene: '随便直播' }, /当前场景/, []],
   ['OBS 推流状态缺失', { unknown: true }, /无法确认 OBS/, []],
   ['OBS 停推报错', { fail: true }, /停推失败/, ['stop']],

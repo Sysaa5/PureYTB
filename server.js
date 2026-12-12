@@ -320,7 +320,9 @@ const server = http.createServer(async (req, res) => {
 
     if (p === '/api/playback') {
       if (req.method === 'POST') {
-        if (req.headers.origin !== `http://${HOST}:${PORT}`) return sendJson(res, 403, { ok: false });
+        if (![`http://${HOST}:${PORT}`, `http://localhost:${PORT}`].includes(req.headers.origin)) {
+          return sendJson(res, 403, { ok: false });
+        }
         const report = JSON.parse(await readBody(req, 1024));
         if (state.id && report.id === state.id && report.updatedAt === state.updatedAt &&
             ['1920x1080', '1080x1920'].includes(report.size)) {

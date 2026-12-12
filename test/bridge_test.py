@@ -41,11 +41,17 @@ class BridgeTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.bridge._stop_file = Path(tmp.name) / "stop.json"
+        self.bridge._start_file = Path(tmp.name) / "start.json"
+        self.start_request("转播")
+
+    def start_request(self, name):
+        request = {"id": "test", "expires": time.time() + 30, "sceneName": name}
+        self.bridge._start_file.write_text(json.dumps(request), encoding="utf-8")
 
     def test_load_and_start_once(self):
         self.bridge.script_load({})
         name, _, callback = self.obs.obs_hotkey_register_frontend.call_args.args
-        self.assertEqual(name, "pureytb.bilibili.start")
+        self.assertEqual(name, "pureytb.bilibili.start.v2")
         observed = []
 
         def click():
@@ -86,11 +92,28 @@ class BridgeTest(unittest.TestCase):
         self.assertFalse(self.checks.autoFillStreamServer.Bool)
         self.assertNotIn("secret", str(self.obs.script_log.call_args))
 
-    def stop_request(self):
+    def test_custom_scene_and_late_scene_change(self):
+        self.start_request("Live 直播")
+        self.obs.obs_source_get_name.side_effect = ["Live 直播", "另一个场景"]
+        self.bridge._start(True)
+        self.bili.ButtonFunction.button_function_start_live.assert_not_called()
+        self.obs.obs_source_get_name.side_effect = None
+        self.obs.obs_source_get_name.return_value = "Live 直播"
+        self.bridge._start(True)
+        self.bili.ButtonFunction.button_function_start_live.assert_called_once()
+        self.bili.get_live_status.side_effect = [1, 0]
+        self.assertEqual(self.stop_request("Live 直播"), "stopped")
+
+    def test_missing_start_request_cannot_publish(self):
+        self.bridge._start_file.unlink()
+        self.bridge._start(True)
+        self.bili.ButtonFunction.button_function_start_live.assert_not_called()
+
+    def stop_request(self, name="转播"):
         self.bridge.script_load({})
         callbacks = {call.args[0]: call.args[2] for call in self.obs.obs_hotkey_register_frontend.call_args_list}
-        callback = callbacks["pureytb.bilibili.stop"]
-        request = {"id": "test", "expires": time.time() + 30}
+        callback = callbacks["pureytb.bilibili.stop.v2"]
+        request = {"id": "test", "expires": time.time() + 30, "sceneName": name}
         self.bridge._stop_file.write_text(json.dumps(request), encoding="utf-8")
         with patch("time.sleep"):
             callback(False)

@@ -9,6 +9,7 @@ import obspython as obs
 
 
 _last_start = -float("inf")
+_start_file = Path(__file__).with_name(".ytl-start.json")
 _stop_file = Path(__file__).with_name(".ytl-stop.json")
 
 
@@ -32,12 +33,12 @@ def _bilibili(require_area=True):
     return bili
 
 
-def _in_scene():
+def _in_scene(expected):
     scene = obs.obs_frontend_get_current_scene()
     if not scene:
         return False
     try:
-        return obs.obs_source_get_name(scene) == "转播"
+        return bool(expected) and obs.obs_source_get_name(scene) == expected
     finally:
         obs.obs_source_release(scene)
 
@@ -57,12 +58,19 @@ def _start(pressed):
     if not pressed or obs.obs_frontend_streaming_active() or time.monotonic() - _last_start < 30:
         return
     try:
+        if not _start_file.exists():
+            return
+        request = json.loads(_start_file.read_text(encoding="utf-8"))
+        if request["expires"] < time.time() or not _in_scene(request["sceneName"]):
+            return
         bili = _bilibili()
         bili.clear_cache()
         if bili.get_live_status() != 0:
             obs.script_log(obs.LOG_WARNING, "B 站已开播或无法确认房间状态，跳过申请。")
             return
-        if not _in_scene() or obs.obs_frontend_streaming_active():
+        if (obs.obs_frontend_streaming_active() or not _in_scene(request["sceneName"])
+                or not _start_file.exists() or request["expires"] < time.time()
+                or json.loads(_start_file.read_text(encoding="utf-8")) != request):
             return
 
         _last_start = time.monotonic()
@@ -80,7 +88,7 @@ def _start(pressed):
         obs.script_log(obs.LOG_ERROR, "B 站开播失败，请检查脚本状态（%s）" % type(exc).__name__)
 
 
-def _stop_room():
+def _stop_room(scene_name):
     # OBS 停推事件可能已触发原脚本的联动下播，必须跳过缓存再判断。
     bili = _bilibili(require_area=False)
     bili.clear_cache()
@@ -89,7 +97,7 @@ def _stop_room():
         return "offline"
     if status != 1:
         return "unknown"
-    if obs.obs_frontend_streaming_active() or not _in_scene():
+    if obs.obs_frontend_streaming_active() or not _in_scene(scene_name):
         return "changed"
     _click(bili, bili.ButtonFunction.button_function_stop_live)
     # 只重查状态，不重复发关播请求。按钮返回成功也可能有状态同步延迟。
@@ -111,7 +119,7 @@ def _stop(pressed):
     if request.get("result") or request["expires"] < time.time():
         return
     try:
-        result = _stop_room()
+        result = _stop_room(request["sceneName"])
     except Exception as exc:
         obs.script_log(obs.LOG_ERROR, "B 站关播状态未确认（%s）" % type(exc).__name__)
         result = "unknown"
@@ -127,9 +135,9 @@ def _stop(pressed):
 def script_load(settings):
     try:
         _bilibili(require_area=False)
-        obs.obs_hotkey_register_frontend("pureytb.bilibili.stop", "PureYTB 确认并结束 B 站直播", _stop)
+        obs.obs_hotkey_register_frontend("pureytb.bilibili.stop.v2", "PureYTB 确认并结束 B 站直播", _stop)
         _bilibili()
     except RuntimeError as exc:
         obs.script_log(obs.LOG_WARNING, str(exc))
         return
-    obs.obs_hotkey_register_frontend("pureytb.bilibili.start", "PureYTB 开始 B 站直播并推流", _start)
+    obs.obs_hotkey_register_frontend("pureytb.bilibili.start.v2", "PureYTB 开始 B 站直播并推流", _start)
