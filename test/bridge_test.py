@@ -1,7 +1,10 @@
 """在模拟 OBS 和 B 站接口上测试，绝不连接真实直播间。"""
 
 import importlib.util
+import json
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -35,6 +38,9 @@ class BridgeTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("bridge", Path(__file__).parents[1] / "pureytb_obs.py")
         self.bridge = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.bridge)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.bridge._stop_file = Path(tmp.name) / "stop.json"
 
     def test_load_and_start_once(self):
         self.bridge.script_load({})
@@ -78,6 +84,62 @@ class BridgeTest(unittest.TestCase):
         self.bridge._start(True)
         self.assertIs(self.bili.update_ui_interface_data, self.refresh)
         self.assertFalse(self.checks.autoFillStreamServer.Bool)
+        self.assertNotIn("secret", str(self.obs.script_log.call_args))
+
+    def stop_request(self):
+        self.bridge.script_load({})
+        callbacks = {call.args[0]: call.args[2] for call in self.obs.obs_hotkey_register_frontend.call_args_list}
+        callback = callbacks["pureytb.bilibili.stop"]
+        request = {"id": "test", "expires": time.time() + 30}
+        self.bridge._stop_file.write_text(json.dumps(request), encoding="utf-8")
+        with patch("time.sleep"):
+            callback(False)
+            callback(True)
+            callback(True)
+        reply = json.loads(self.bridge._stop_file.read_text(encoding="utf-8"))
+        self.assertEqual(reply["id"], request["id"])
+        return reply["result"]
+
+    def test_stop_waits_for_room_and_resets_start_guard(self):
+        self.bridge._last_start = time.monotonic()
+        self.bili.get_live_status.side_effect = [1, 1, 0]
+        self.assertEqual(self.stop_request(), "stopped")
+        self.bili.ButtonFunction.button_function_stop_live.assert_called_once()
+        self.assertEqual(self.bili.clear_cache.call_count, 3)
+        self.assertIs(self.bili.update_ui_interface_data, self.refresh)
+        self.assertEqual(self.bridge._last_start, -float("inf"))
+
+    def test_already_offline_no_second_stop(self):
+        self.assertEqual(self.stop_request(), "offline")
+        self.bili.ButtonFunction.button_function_stop_live.assert_not_called()
+
+    def test_unknown_status_is_not_offline(self):
+        self.bili.get_live_status.return_value = None
+        self.assertEqual(self.stop_request(), "unknown")
+        self.bili.ButtonFunction.button_function_stop_live.assert_not_called()
+
+    def test_still_live_after_button_success(self):
+        self.bili.get_live_status.return_value = 1
+        self.assertEqual(self.stop_request(), "unconfirmed")
+        self.bili.ButtonFunction.button_function_stop_live.assert_called_once()
+
+    def test_no_late_stop_after_restart(self):
+        self.obs.obs_frontend_streaming_active.return_value = True
+        self.bili.get_live_status.return_value = 1
+        self.assertEqual(self.stop_request(), "changed")
+        self.bili.ButtonFunction.button_function_stop_live.assert_not_called()
+
+    def test_no_stop_without_current_request(self):
+        self.bridge._stop(True)
+        self.bridge._stop_file.write_text('{"id":"old","expires":0}', encoding="utf-8")
+        self.bridge._stop(True)
+        self.bili.get_live_status.assert_not_called()
+
+    def test_stop_exception_does_not_leak_credentials(self):
+        self.bili.get_live_status.return_value = 1
+        self.bili.ButtonFunction.button_function_stop_live.side_effect = ValueError("secret")
+        self.assertEqual(self.stop_request(), "unknown")
+        self.assertIs(self.bili.update_ui_interface_data, self.refresh)
         self.assertNotIn("secret", str(self.obs.script_log.call_args))
 
 

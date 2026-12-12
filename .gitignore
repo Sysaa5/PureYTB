@@ -3,6 +3,8 @@ state.json
 server.log
 node_modules/
 __pycache__/
+.ytl-stop.json
+.ytl-stop.tmp
 
 # 系统垃圾
 Thumbs.db

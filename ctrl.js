@@ -4,6 +4,7 @@
 /**
  * PureYTB 命令行控制
  *   ytl live <链接>   自动适配 OBS 并调用 B 站脚本开播
+ *   ytl stop          停止 OBS 推流、结束 B 站直播并清空播放器
  *   ytl <链接或ID>    切换直播目标
  *   ytl status        查看当前目标
  *   ytl off           关闭画面
@@ -16,6 +17,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const OBS = require('./lib/obs');
 const Live = require('./lib/live');
+const { stop, checkStopBridge } = require('./lib/stop');
 const YT = require('./lib/yt');
 
 // Windows 控制台默认代码页不是 UTF-8 时，中文会变成乱码；直接 node ctrl.js 运行时也修一下
@@ -102,7 +104,8 @@ function usage() {
   ytl live <链接或ID>       启动 OBS、适配横竖屏并调用 B 站脚本开播
   ytl live <链接> --preview 在 OBS 排练，绝不发起开播
   ytl <直播链接或视频ID>    只换源，推流时自动适配方向，不会开播
-  ytl check                 检查已打开的 OBS 和 B 站开播脚本
+  ytl stop                  停止 OBS 推流、结束 B 站直播并清空播放器
+  ytl check                 检查已打开的 OBS 和 B 站开播、关播热键
   ytl status                查看当前播放目标
   ytl off                   清空播放器（不会停推或下播）
   ytl serve                 前台启动控制服务（Ctrl+C 结束）
@@ -123,6 +126,7 @@ function usage() {
   ytl https://www.youtube.com/live/aBcDeFgHiJk
   ytl aBcDeFgHiJk
   ytl @somechannel/live
+  ytl stop
   ytl off
   ytl --port 8766 status
 
@@ -262,7 +266,8 @@ async function cmdCheck() {
     await Live.inspect(call, BASE);
     say('✔ 「转播」场景的横屏、竖屏浏览器源已就绪。');
     await Live.checkBridge(call);
-    say('✔ B 站开播热键已注册。');
+    await checkStopBridge(call);
+    say('✔ B 站开播、关播热键均已注册。');
   } finally {
     obs.close();
   }
@@ -288,13 +293,41 @@ async function cmdStatus() {
   say(`服务地址: ${BASE}/   (在线预览连接数: ${up.targets})`);
 }
 
+async function clearPlayer() {
+  const { status, json } = await api('/api/off');
+  if (status !== 200 || !json?.ok || json.state?.kind !== 'none') {
+    throw new Error('清空播放目标失败，请检查本地控制服务。');
+  }
+}
+
+async function cmdStop() {
+  if (args.length !== 1 || preview || direction) throw new Error('关播请单独使用 ytl stop。');
+  const obs = await OBS.open();
+  if (!obs) throw new Error('无法连接 OBS，未能确认下播，请检查 OBS 和 B 站直播间。');
+  try {
+    await stop({
+      call: obs.call, say,
+      async clear() {
+        if (await health(1200)) return clearPlayer();
+        // 控制服务可能已先退出，清掉保存的频道跟随状态，避免下次重启恢复播放。
+        if (fs.existsSync(STATE_FILE)) {
+          const empty = { kind: 'none', id: null, updatedAt: new Date().toISOString() };
+          fs.writeFileSync(STATE_FILE, JSON.stringify(empty, null, 2) + '\n');
+        }
+      },
+    });
+  } finally {
+    obs.close();
+  }
+}
+
 async function cmdOff() {
   const up = await health(1200);
   if (!up) {
     say('控制服务未运行，画面本来就没有内容。');
     return;
   }
-  await api('/api/off');
+  await clearPlayer();
   say('✔ 已清空播放目标。此命令不会停止推流或下播。');
 }
 
@@ -353,6 +386,8 @@ async function cmdOpen() {
         return await cmdSet(args.slice(1), true);
       case 'check':
         return await cmdCheck();
+      case 'stop':
+        return await cmdStop();
       case 'off':
       case 'clear':
       case 'blank':
