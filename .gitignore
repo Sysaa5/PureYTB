@@ -6,6 +6,9 @@ __pycache__/
 .ytl-stop.json
 .ytl-stop.tmp
 .ytl-start.json
+.ytl-resize.json
+.ytl-resize.tmp
+.ytl-auto-stop-*.json
 .ytl-proxy
 .ytl-cookies-from-browser
 

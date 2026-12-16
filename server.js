@@ -14,6 +14,8 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const YT = require('./lib/yt');
+const { createMonitor } = require('./lib/auto-stop');
+const { requestPending } = require('./lib/bridge');
 
 const ROOT = __dirname;
 const INDEX_FILE = path.join(ROOT, 'index.html');
@@ -45,6 +47,7 @@ const EMPTY_STATE = {
 };
 
 let state = loadState();
+const monitor = createMonitor({ port: PORT, getState: () => state, clear: () => clearTarget(true), log });
 const sseClients = new Set();
 // 只存放当前目标的 OBS 播放回执，不持久化，也不提供任何推流接口。
 const playback = new Map();
@@ -70,7 +73,12 @@ function saveState() {
   }
 }
 
-function applyState(patch) {
+function applyState(patch, autoClear = false) {
+  if (!autoClear) {
+    if (monitor.stopping) throw new Error('正在确认自动下播结果，请稍后再切换播放目标。');
+    if (requestPending('resize')) throw new Error('OBS 正在切换分辨率，请稍后再切换播放目标。');
+    monitor.cancel();
+  }
   playback.clear();
   state = { ...state, ...patch, updatedAt: new Date().toISOString() };
   saveState();
@@ -159,28 +167,29 @@ async function setTarget(rawInput) {
   return { code: 200, body: { ok: true, state: next, resolve: resolved } };
 }
 
-function clearTarget() {
-  const next = applyState({ ...EMPTY_STATE, note: null });
+function clearTarget(autoClear = false) {
+  const next = applyState({ ...EMPTY_STATE, note: null }, autoClear);
   log('已关闭画面');
   return next;
 }
 
 /** 定时检查绑定的频道 */
 async function tickFollow() {
-  if (ticking) return;
+  // 自动下播绑定用户选中的单场直播。频道页临时查不到直播时，仍按原 ID 核实。
+  if (ticking || monitor.status.enabled || requestPending('resize')) return;
   if (state.kind !== 'channel' || !state.channelUrl || !state.follow) return;
   ticking = true;
   const original = state;
   try {
     const r = await YT.resolveChannelLive(state.channelUrl, { timeout: 15000 });
-    if (!r.ok || original !== state) return;
+    if (!r.ok || original !== state || monitor.status.enabled) return;
     if (r.id === state.id) {
       if (r.id && !state.live) applyState({ live: true, note: null });
       return;
     }
     if (r.id) {
       const meta = await YT.fetchVideoMeta(r.id, { timeout: 4000 });
-      if (original !== state) return;
+      if (original !== state || monitor.status.enabled) return;
       applyState({
         id: r.id,
         live: true,
@@ -311,7 +320,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p === '/api/health') {
-      return sendJson(res, 200, { ok: true, app: APP_NAME, port: PORT, targets: sseClients.size, playback: true });
+      return sendJson(res, 200, {
+        ok: true, app: APP_NAME, port: PORT, targets: sseClients.size, playback: true,
+        serverId: monitor.serverId, autoStop: monitor.status,
+      });
     }
 
     if (p === '/api/state') {
@@ -364,6 +376,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p === '/api/shutdown') {
+      if (monitor.stopping || requestPending('resize')) {
+        return sendJson(res, 409, { ok: false, error: '正在调整 OBS 输出或确认下播，请稍后再试。' });
+      }
+      monitor.cancel();
       sendJson(res, 200, { ok: true, message: '控制服务已停止' });
       log('收到停止指令，服务退出');
       setTimeout(() => process.exit(0), 150).unref();
@@ -411,4 +427,5 @@ server.listen(PORT, HOST, () => {
 });
 
 setInterval(tickFollow, FOLLOW_MS).unref();
+setInterval(() => monitor.tick().catch(error => log('自动下播监测失败', error.message)), 500).unref();
 if (state.kind === 'channel') setTimeout(tickFollow, 3000).unref();

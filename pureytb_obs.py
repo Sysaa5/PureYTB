@@ -11,10 +11,12 @@ import obspython as obs
 _last_start = -float("inf")
 _start_file = Path(__file__).with_name(".ytl-start.json")
 _stop_file = Path(__file__).with_name(".ytl-stop.json")
+_resize_file = Path(__file__).with_name(".ytl-resize.json")
+_resize_guard = None
 
 
 def script_description():
-    return "PureYTB 一键开播和关播。请在 bilibili_live_multi.py 之后加载，无需绑定键盘快捷键。"
+    return "PureYTB 一键开播、切换分辨率和关播。请在 bilibili_live_multi.py 之后加载，无需绑定键盘快捷键。"
 
 
 def _bilibili(require_area=True):
@@ -51,6 +53,31 @@ def _click(bili, button):
         return button()
     finally:
         bili.update_ui_interface_data = refresh
+
+
+def _read_request(file):
+    try:
+        request = json.loads(file.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return None
+    return request if isinstance(request, dict) else None
+
+
+def _reply(file, request, result):
+    tmp = file.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps({**request, "result": result}), encoding="utf-8")
+        # 写回前再核对，避免覆盖已取消或被替换的请求。
+        if _read_request(file) == request:
+            tmp.replace(file)
+            return True
+    except OSError as exc:
+        obs.script_log(obs.LOG_ERROR, "写入请求回执失败（%s）" % type(exc).__name__)
+    try:
+        tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return False
 
 
 def _start(pressed):
@@ -125,17 +152,96 @@ def _stop(pressed):
         result = "unknown"
     if result in ("stopped", "offline"):
         _last_start = -float("inf")
-    if _stop_file.exists() and json.loads(_stop_file.read_text(encoding="utf-8")) == request:
-        request["result"] = result
-        tmp = _stop_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(request), encoding="utf-8")
-        tmp.replace(_stop_file)
+    _reply(_stop_file, request, result)
+
+
+def _restore_resize():
+    global _resize_guard
+    if _resize_guard is None:
+        return
+    _, checks, original = _resize_guard
+    _resize_guard = None
+    checks.linkStreamLiveStop.Bool, checks.linkStreamLiveStart.Bool = original
+    obs.timer_remove(_watch_resize)
+
+
+def _watch_resize():
+    if _resize_guard is None:
+        return
+    reply = _resize_guard[0]
+    if time.time() < reply["expires"]:
+        try:
+            if _read_request(_resize_file) == reply:
+                return
+        except OSError:
+            # 临时读锁期间仍可能处于停推流程，保留保护直至能读取或请求过期。
+            return
+    _restore_resize()
+
+
+def _resize_status(request):
+    expires = request.get("expires")
+    if (not isinstance(request.get("id"), str) or not request["id"].strip()
+            or not isinstance(request.get("sceneName"), str) or not request["sceneName"]
+            or not isinstance(expires, (int, float)) or not time.time() < expires < float("inf")):
+        return "invalid"
+    if not _in_scene(request["sceneName"]) or not obs.obs_frontend_streaming_active():
+        return "changed"
+    return "ready"
+
+
+def _prepare_resize(request):
+    global _resize_guard
+    status = _resize_status(request)
+    if status != "ready":
+        return status
+    # 仅屏蔽原脚本对 STREAMING_STOPPED / STARTED 两个事件的联动，不写入用户设置。
+    checks = _bilibili(require_area=False).widget.CheckBox
+    original = checks.linkStreamLiveStop.Bool, checks.linkStreamLiveStart.Bool
+    _resize_guard = {**request, "result": "ready"}, checks, original
+    checks.linkStreamLiveStop.Bool = checks.linkStreamLiveStart.Bool = False
+    obs.timer_add(_watch_resize, 250)
+    return _resize_status(request)
+
+
+def _resize(pressed):
+    if not pressed:
+        return
+    # 连续换源时，上一条请求的清理定时器可能还没执行。
+    _watch_resize()
+    if _resize_guard is not None:
+        return
+    ready = False
+    try:
+        request = _read_request(_resize_file)
+        if request is None or "result" in request:
+            return
+        try:
+            result = _prepare_resize(request)
+        except Exception as exc:
+            obs.script_log(obs.LOG_ERROR, "未能暂停 B 站推流联动（%s）" % type(exc).__name__)
+            result = "unavailable"
+        ready = _reply(_resize_file, request, result) and result == "ready"
+    except OSError as exc:
+        obs.script_log(obs.LOG_ERROR, "读取切换分辨率请求失败（%s）" % type(exc).__name__)
+    finally:
+        if not ready:
+            _restore_resize()
+
+
+def script_unload():
+    if _resize_guard is not None:
+        try:
+            _reply(_resize_file, _resize_guard[0], "unavailable")
+        finally:
+            _restore_resize()
 
 
 def script_load(settings):
     try:
         _bilibili(require_area=False)
         obs.obs_hotkey_register_frontend("pureytb.bilibili.stop.v2", "PureYTB 确认并结束 B 站直播", _stop)
+        obs.obs_hotkey_register_frontend("pureytb.bilibili.resize.v2", "PureYTB 切换分辨率时暂停 B 站联动", _resize)
         _bilibili()
     except RuntimeError as exc:
         obs.script_log(obs.LOG_WARNING, str(exc))

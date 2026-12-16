@@ -17,7 +17,8 @@ class BridgeTest(unittest.TestCase):
         self.obs.obs_data_get_string.return_value = "pc_link"
         self.obs.obs_frontend_streaming_active.return_value = False
         self.obs.obs_source_get_name.return_value = "转播"
-        self.checks = NS(autoFillStreamServer=NS(Bool=False), linkStreamLiveStart=NS(Bool=False))
+        self.checks = NS(autoFillStreamServer=NS(Bool=False), linkStreamLiveStart=NS(Bool=False),
+                         linkStreamLiveStop=NS(Bool=True))
         self.refresh = Mock()
         self.bili = NS(
             __script_data__=object(),
@@ -42,6 +43,7 @@ class BridgeTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.bridge._stop_file = Path(tmp.name) / "stop.json"
         self.bridge._start_file = Path(tmp.name) / "start.json"
+        self.bridge._resize_file = Path(tmp.name) / "resize.json"
         self.start_request("转播")
 
     def start_request(self, name):
@@ -164,6 +166,147 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.stop_request(), "unknown")
         self.assertIs(self.bili.update_ui_interface_data, self.refresh)
         self.assertNotIn("secret", str(self.obs.script_log.call_args))
+
+    def resize_request(self, active=True, **overrides):
+        self.obs.obs_frontend_streaming_active.return_value = active
+        request = {"id": "resize", "sceneName": "转播", "expires": time.time() + 90, **overrides}
+        self.bridge._resize_file.write_text(json.dumps(request), encoding="utf-8")
+        return request
+
+    def resize_reply(self):
+        return json.loads(self.bridge._resize_file.read_text(encoding="utf-8"))
+
+    def links(self):
+        return self.checks.linkStreamLiveStop.Bool, self.checks.linkStreamLiveStart.Bool
+
+    def test_resize_ready_only_after_both_links_paused_and_timer_registered(self):
+        self.bridge.script_load({})
+        callbacks = {call.args[0]: call.args[2] for call in self.obs.obs_hotkey_register_frontend.call_args_list}
+        resize = callbacks["pureytb.bilibili.resize.v2"]
+
+        def on_timer_add(callback, interval):
+            self.assertEqual(interval, 250)
+            self.assertEqual(self.links(), (False, False))
+            self.assertNotIn("result", self.resize_reply())
+
+        self.obs.timer_add.side_effect = on_timer_add
+        for original in [(True, True), (True, False), (False, True), (False, False)]:
+            with self.subTest(original=original):
+                self.checks.linkStreamLiveStop.Bool, self.checks.linkStreamLiveStart.Bool = original
+                request = self.resize_request()
+                resize(False)
+                self.assertEqual(self.resize_reply(), request)
+                resize(True)
+                resize(True)
+                self.assertEqual(self.resize_reply(), {**request, "result": "ready"})
+                tick = self.obs.timer_add.call_args.args[0]
+                self.obs.timer_add.assert_called_once()
+                for active in (False, True):
+                    self.obs.obs_frontend_streaming_active.return_value = active
+                    tick()
+                    self.assertEqual(self.links(), (False, False))
+                    self.obs.timer_remove.assert_not_called()
+                self.bridge._resize_file.unlink()
+                tick()
+                self.assertEqual(self.links(), original)
+                self.obs.timer_remove.assert_called_once_with(tick)
+                self.obs.timer_add.reset_mock()
+                self.obs.timer_remove.reset_mock()
+        self.bili.ButtonFunction.button_function_stop_live.assert_not_called()
+        self.bili.ButtonFunction.button_function_start_live.assert_not_called()
+        self.obs.obs_data_set_bool.assert_not_called()
+
+    def test_resize_rejects_missing_invalid_or_changed_requests(self):
+        self.bridge._resize(True)
+        self.bridge._resize_file.write_text("{", encoding="utf-8")
+        self.bridge._resize(True)
+        for args, result in [
+            ({"expires": 0}, "invalid"), ({"expires": "later"}, "invalid"), ({"id": ""}, "invalid"),
+            ({"sceneName": "另一个场景"}, "changed"), ({"active": False}, "changed"),
+        ]:
+            with self.subTest(args=args):
+                request = self.resize_request(**args)
+                self.bridge._resize(True)
+                self.assertEqual(self.resize_reply(), {**request, "result": result})
+        self.obs.timer_add.assert_not_called()
+        self.assertEqual(self.links(), (True, False))
+
+    def test_resize_expiry_and_replacement_restore_links(self):
+        request = self.resize_request()
+        self.bridge._resize(True)
+        tick = self.obs.timer_add.call_args.args[0]
+        with patch("time.time", return_value=request["expires"]):
+            tick()
+        self.assertEqual(self.links(), (True, False))
+        self.obs.timer_remove.assert_called_once_with(tick)
+
+        self.resize_request()
+        self.bridge._resize(True)
+        replacement = self.resize_request(id="new")
+        tick()
+        self.assertEqual(self.links(), (True, False))
+        self.assertEqual(self.resize_reply(), replacement)
+
+    def test_resize_rechecks_deadline_and_scene_before_ready(self):
+        request = self.resize_request()
+        end = request["expires"]
+        with patch("time.time", side_effect=[end - 1, end]):
+            self.bridge._resize(True)
+        self.assertEqual(self.resize_reply()["result"], "invalid")
+        self.assertEqual(self.links(), (True, False))
+
+        self.resize_request()
+        self.obs.obs_source_get_name.side_effect = ["转播", "另一个场景"]
+        self.bridge._resize(True)
+        self.assertEqual(self.resize_reply()["result"], "changed")
+        self.assertEqual(self.links(), (True, False))
+
+    def test_resize_transient_read_lock_does_not_enable_stop_link(self):
+        request = self.resize_request()
+        self.bridge._resize(True)
+        tick = self.obs.timer_add.call_args.args[0]
+        with patch.object(Path, "read_text", side_effect=PermissionError()):
+            tick()
+            self.assertEqual(self.links(), (False, False))
+            with patch("time.time", return_value=request["expires"]):
+                tick()
+        self.assertEqual(self.links(), (True, False))
+        self.obs.timer_remove.assert_called_once_with(tick)
+
+    def test_resize_unload_revokes_ready_and_restores_links(self):
+        self.resize_request()
+        self.bridge._resize(True)
+        self.bridge.script_unload()
+        self.assertEqual(self.resize_reply()["result"], "unavailable")
+        self.assertEqual(self.links(), (True, False))
+        self.obs.timer_remove.assert_called_once_with(self.obs.timer_add.call_args.args[0])
+
+    def test_resize_timer_failure_restores_links(self):
+        self.resize_request()
+        self.obs.timer_add.side_effect = RuntimeError("secret")
+        self.bridge._resize(True)
+        self.assertEqual(self.resize_reply()["result"], "unavailable")
+        self.assertEqual(self.links(), (True, False))
+        self.assertNotIn("secret", str(self.obs.script_log.call_args))
+
+    def test_resize_write_failure_restores_links_and_removes_timer(self):
+        request = self.resize_request()
+        with patch.object(Path, "replace", side_effect=PermissionError("secret")):
+            self.bridge._resize(True)
+        self.assertEqual(self.resize_reply(), request)
+        self.assertFalse(self.bridge._resize_file.with_suffix(".tmp").exists())
+        self.assertEqual(self.links(), (True, False))
+        self.obs.timer_remove.assert_called_once_with(self.obs.timer_add.call_args.args[0])
+        self.assertNotIn("secret", str(self.obs.script_log.call_args))
+
+    def test_resize_does_not_acknowledge_a_replacement_request(self):
+        self.resize_request()
+        self.obs.timer_add.side_effect = lambda *_: self.resize_request(id="other")
+        self.bridge._resize(True)
+        self.assertEqual(self.resize_reply()["id"], "other")
+        self.assertNotIn("result", self.resize_reply())
+        self.assertEqual(self.links(), (True, False))
+        self.obs.timer_remove.assert_called_once_with(self.obs.timer_add.call_args.args[0])
 
 
 if __name__ == "__main__":

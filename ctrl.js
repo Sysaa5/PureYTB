@@ -19,7 +19,8 @@ const OBS = require('./lib/obs');
 const Live = require('./lib/live');
 const { stop } = require('./lib/stop');
 const { inspect } = require('./lib/scene');
-const { bridgeHotkey } = require('./lib/bridge');
+const { bridgeHotkey, requestPending } = require('./lib/bridge');
+const { armAutoStop } = require('./lib/auto-stop');
 const YT = require('./lib/yt');
 
 // Windows 控制台默认代码页不是 UTF-8 时，中文会变成乱码；直接 node ctrl.js 运行时也修一下
@@ -41,6 +42,7 @@ const argv = process.argv.slice(2);
 
 let port = Number(process.env.PUREYTB_PORT || 8765);
 let preview = false;
+let autoStop;
 let direction;
 let cookiesFromBrowser;
 const args = [];
@@ -52,6 +54,12 @@ for (let i = 0; i < argv.length; i++) {
     port = Number(a.slice(7));
   } else if (a === '--preview') {
     preview = true;
+  } else if (a === '--auto-stop' || a === '--no-auto-stop') {
+    if (autoStop !== undefined) {
+      console.error('只能指定一个自动下播选项。');
+      process.exit(1);
+    }
+    autoStop = a === '--auto-stop';
   } else if (a.toLowerCase() === '--cookies-from-browser') {
     if (argv[++i]?.toLowerCase() !== 'firefox') {
       console.error('请指定 Firefox，例如 --cookies-from-browser firefox。');
@@ -113,11 +121,14 @@ function usage() {
 
 用法:
   ytl live <链接或ID>       启动 OBS、适配横竖屏并调用 B 站脚本开播
+  ytl live <链接> --auto-stop  确认原直播结束后自动停推并结束 B 站直播
   ytl live <链接> --preview 在 OBS 排练，绝不发起开播
-  ytl <直播链接或视频ID>    只换源，推流时自动适配方向，不会开播
+  ytl <直播链接或视频ID>    换源；推流中输出尺寸不符时短暂停推，调整后重推
+  ytl <链接> --auto-stop    换源并启用自动下播，后续换源默认沿用
+  ytl <链接> --no-auto-stop 换源并关闭自动下播
   ytl stop                  停止 OBS 推流、结束 B 站直播并清空播放器
-  ytl check                 检查已打开的 OBS 和 B 站开播、关播热键
-  ytl status                查看当前播放目标
+  ytl check                 检查 OBS 和开播、换分辨率、关播热键
+  ytl status                查看当前播放目标和自动下播状态
   ytl off                   清空播放器（不会停推或下播）
   ytl serve                 前台启动控制服务（Ctrl+C 结束）
   ytl shutdown              停止后台控制服务
@@ -233,8 +244,11 @@ async function setPlayer(input, probe) {
 }
 
 async function cmdSet(targetParts, live = false) {
+  if (requestPending('resize') || requestPending('stop')) {
+    throw new Error('OBS 正在切换分辨率或关播，请稍后再换源。');
+  }
   if (live && (targetParts.length !== 1 || (targetParts[0].startsWith('--') && !YT.ID_RE.test(targetParts[0])))) {
-    throw new Error('用法：ytl live <链接或ID> [--preview] [--portrait | --landscape]。含特殊字符的链接请加双引号。');
+    throw new Error('用法：ytl live <链接或ID> [--preview | --auto-stop] [--portrait | --landscape]。含特殊字符的链接请加双引号。');
   }
   const input = targetParts.join(' ').trim();
   const target = YT.parseTarget(input);
@@ -246,20 +260,28 @@ async function cmdSet(targetParts, live = false) {
     const active = obs && (await obs.call('GetStreamStatus')).outputActive;
     if (active && preview) throw new Error('OBS 正在推流，已取消预览，避免影响直播。');
     if (!live && !active) {
+      if (autoStop !== undefined) throw new Error('未在推流。要开播并启用自动下播，请用 ytl live <链接> --auto-stop。');
       await setPlayer(input);
       say('✔ 已切换播放器，未发起开播。');
       return;
     }
-    if (!up.playback) throw new Error('请先执行 ytl shutdown 关闭旧版服务，再重新执行此命令。');
+    const watch = autoStop ?? !!(active && up.autoStop?.enabled);
+    if (!up.playback || (watch && !up.serverId)) throw new Error('请先执行 ytl shutdown 关闭旧版服务，再重新执行此命令。');
     say(direction ? `使用指定方向「${direction}」。` : '正在识别 YouTube 视频尺寸…');
     const probe = await Live.probeVideo(target, direction, { say, cookiesFromBrowser });
     if (probe.width) say(`原视频 ${probe.width}×${probe.height}（${probe.direction}）`);
     if (!obs) obs = await OBS.open({ start: true, say });
-    await Live.run({
+    const { state, sceneName } = await Live.run({
       call: obs.call, api, say, base: BASE, direction: probe.direction, active,
       mode: preview ? 'preview' : live ? 'live' : 'switch',
-      select: () => setPlayer(input, probe),
+      select: () => setPlayer(input, probe), autoStop: watch,
     });
+    if (watch) {
+      const info = await armAutoStop({ port, serverId: up.serverId, health, sceneName, state, probe, cookiesFromBrowser });
+      printMonitor(info);
+    } else if (autoStop === false) {
+      say('自动下播已关闭。');
+    }
   } finally {
     obs?.close();
   }
@@ -276,10 +298,27 @@ async function cmdCheck() {
     say(`✔ 场景「${sceneName}」，横屏源「${sources.横屏.sourceName}」，竖屏源「${sources.竖屏.sourceName}」。`);
     await bridgeHotkey(call, 'start', sceneName);
     await bridgeHotkey(call, 'stop', sceneName);
-    say('✔ B 站开播、关播热键均已注册。');
+    await bridgeHotkey(call, 'resize', sceneName);
+    say('✔ B 站开播、关播及切换分辨率热键均已注册。');
   } finally {
     obs.close();
   }
+}
+
+function printMonitor(info) {
+  const messages = {
+    connecting: '正在连接 OBS',
+    waiting: '已启用，等待确认 YouTube 正在直播',
+    live: '已启用，确认 YouTube 正在直播',
+    unknown: '已启用，暂时无法核实 YouTube 状态，保持推流',
+    confirming: '已收到一次结束信号，正在等待复查',
+    ignored: '已关闭，普通视频或回放不触发自动下播',
+    stopping: '已确认直播结束，正在关播',
+    stopped: '已自动下播',
+    disconnected: '已关闭，OBS 已停推或连接已断开',
+    failed: '已关闭，请检查 OBS 与 B 站直播间，必要时执行 ytl stop',
+  };
+  say('自动下播: ' + (messages[info.status] || '未启用'));
 }
 
 async function cmdStatus() {
@@ -299,6 +338,7 @@ async function cmdStatus() {
   }
   const r = await api('/api/state');
   printState(r.json);
+  if (up.autoStop) printMonitor(up.autoStop);
   say(`服务地址: ${BASE}/   (在线预览连接数: ${up.targets})`);
 }
 
@@ -361,11 +401,13 @@ async function cmdShutdown() {
     say('控制服务本来就没在运行。');
     return;
   }
+  let result;
   try {
-    await api('/api/shutdown', { timeout: 3000 });
+    result = await api('/api/shutdown', { timeout: 3000 });
   } catch {
     /* 服务退出时连接会被掐断，忽略 */
   }
+  if (result?.status === 409) throw new Error(result.json.error);
   say('✔ 控制服务已停止');
 }
 
@@ -382,6 +424,9 @@ async function cmdOpen() {
 
 (async () => {
   try {
+    if (autoStop !== undefined && (preview || (CMD !== 'live' && !YT.parseTarget(args.join(' '))))) {
+      throw new Error('自动下播选项仅用于 ytl live <链接> 或直播中 ytl <链接> 换源，不能用于预览。');
+    }
     switch (CMD) {
       case '':
       case 'help':
