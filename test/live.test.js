@@ -14,6 +14,7 @@ const hotkey = 'pureytb.bilibili.start.v2';
 const resizeHotkey = 'pureytb.bilibili.resize.v2';
 const wide = { baseWidth: 1920, baseHeight: 1080, outputWidth: 1920, outputHeight: 1080 };
 const tall = { baseWidth: 1080, baseHeight: 1920, outputWidth: 1080, outputHeight: 1920 };
+const subtitles = ['横屏字幕', '竖屏字幕'];
 
 function fixture(t, options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pureytb-live-'));
@@ -28,11 +29,15 @@ function fixture(t, options = {}) {
   const name = options.name || '转播';
   const horizontalName = options.horizontal || '横屏';
   const verticalName = options.vertical || '竖屏';
-  const portrait = options.direction === '竖屏';
+  const direction = options.direction || '横屏';
+  const portrait = direction === '竖屏';
   const items = [
     { sourceName: horizontalName, sceneItemId: 23, sceneItemEnabled: portrait },
     { sourceName: verticalName, sceneItemId: 25, sceneItemEnabled: !portrait },
-    { sourceName: '字幕', sceneItemId: 29, sceneItemEnabled: true },
+    { sourceName: '字幕', inputKind: 'browser_source', sceneItemId: 29, sceneItemEnabled: true },
+    ...(options.subtitles || []).map((sourceName, index) => ({
+      sourceName, inputKind: 'browser_source', sceneItemId: 31 + index, sceneItemEnabled: sourceName !== direction + '字幕',
+    })),
   ];
   let video = options.video || (portrait ? wide : tall);
   let active = !!options.active;
@@ -82,15 +87,19 @@ function fixture(t, options = {}) {
         video = data;
         return {};
       case 'GetInputSettings': {
+        if (data.inputName.endsWith('字幕')) return {
+          inputKind: 'browser_source', inputSettings: { width: 1000, height: 300, url: 'http://127.0.0.1:7355/' },
+        };
         const horizontal = data.inputName === horizontalName;
         return {
           inputKind: 'browser_source',
           inputSettings: { width: horizontal ? 1920 : 1080, height: horizontal ? 1080 : 1920,
-            url: data.inputName === '字幕' ? 'http://127.0.0.1:8766/' : options.url || base + '/' },
+            url: options.url || base + '/' },
         };
       }
       case 'SetSceneItemTransform': return {};
       case 'SetSceneItemEnabled':
+        if (options.failSubtitle && data.sceneItemId === 31) throw new Error('模拟字幕切换失败');
         items.find(item => item.sceneItemId === data.sceneItemId).sceneItemEnabled = data.sceneItemEnabled;
         return {};
       case 'GetSceneItemEnabled':
@@ -131,7 +140,7 @@ function fixture(t, options = {}) {
   };
   return {
     request: {
-      call, base, active, mode: 'live', say() {}, direction: options.direction || '横屏', file,
+      call, base, active, mode: 'live', say() {}, direction, file,
       select() { selected++; return target; },
       api(route) {
         calls.push({ type: 'playback', data: route });
@@ -194,12 +203,13 @@ function assertResumed(f, settings, delayed = false) {
 for (const [mode, direction, settings] of [['switch', '横屏', wide], ['live', '竖屏', tall]]) {
   test('直播换到' + direction + '时只暂停 B 站联动，按源尺寸重新推流 ' + mode, async t => {
     const delayed = mode === 'switch';
-    const f = fixture(t, { active: true, direction, delayed, name: 'Scene 2', hotkeys: [resizeHotkey] });
+    const f = fixture(t, { active: true, direction, delayed, name: 'Scene 2', hotkeys: [resizeHotkey], subtitles });
     await run({ ...f.request, mode });
     assert.deepEqual(f.requests('SetVideoSettings'), [settings]);
     assertResumed(f, settings, delayed);
-    assert.deepEqual(f.items.map(i => i.sceneItemEnabled), [direction === '横屏', direction === '竖屏', true]);
-    assert.equal(f.requests('SetSceneItemTransform').at(-1).sceneItemId, direction === '横屏' ? 23 : 25);
+    const visible = [direction === '横屏', direction === '竖屏'];
+    assert.deepEqual(f.items.map(i => i.sceneItemEnabled), [...visible, true, ...visible]);
+    assert.ok(f.requests('SetSceneItemTransform').every(r => r.sceneItemId === (direction === '横屏' ? 23 : 25)));
   });
 
   test('直播输出尺寸已匹配时无需脚本，也不停推 ' + mode, async t => {
@@ -215,6 +225,25 @@ for (const [mode, direction, settings] of [['switch', '横屏', wide], ['live', 
     assert.deepEqual(f.items.map(i => i.sceneItemEnabled), [direction === '横屏', direction === '竖屏', true]);
   });
 }
+
+test('同方向换源只纠正错位的横竖屏字幕，不改旧字幕或停推', async t => {
+  const f = fixture(t, { active: true, video: wide, subtitles });
+  f.items[0].sceneItemEnabled = true;
+  f.items[1].sceneItemEnabled = false;
+  await run({ ...f.request, mode: 'switch' });
+  assert.deepEqual(f.items.map(i => i.sceneItemEnabled), [true, false, true, true, false]);
+  assert.deepEqual(f.requests('SetSceneItemEnabled').map(r => r.sceneItemId).sort(), [31, 32]);
+  assertUninterrupted(f);
+});
+
+test('字幕切换报错时仍完成主画面换源', async t => {
+  const f = fixture(t, { active: true, video: wide, subtitles, failSubtitle: true });
+  await run({ ...f.request, mode: 'switch' });
+  assert.ok(f.requests('SetSceneItemEnabled').some(r => r.sceneItemId === 31));
+  assert.deepEqual(f.items.slice(0, 3).map(i => i.sceneItemEnabled), [true, false, true]);
+  assert.ok(f.requests('playback').length);
+  assertUninterrupted(f);
+});
 
 test('横屏画布已匹配但输出仍为 720p 时改为 1080p 重新推流', async t => {
   const f = fixture(t, { active: true, unavailable: true, video: { ...wide, outputWidth: 1280, outputHeight: 720 } });
@@ -270,12 +299,16 @@ for (const failResize of ['before', 'after']) {
   });
 }
 
-test('预览只准备 OBS，不需要开播脚本', async t => {
-  const f = fixture(t, { hotkeys: [] });
-  await run({ ...f.request, mode: 'preview' });
-  assert.equal(f.requests('TriggerHotkeyByName').length, 0);
-  assert.equal(f.changed(), 1);
-});
+for (const subtitle of subtitles) {
+  test('横屏预览仅有' + subtitle + '时同步其显隐，无需开播脚本', async t => {
+    const f = fixture(t, { hotkeys: [], subtitles: [subtitle] });
+    await run({ ...f.request, mode: 'preview' });
+    assert.deepEqual(f.items.map(i => i.sceneItemEnabled), [true, false, true, subtitle === '横屏字幕']);
+    assert.deepEqual(f.requests('SetSceneItemEnabled').map(r => r.sceneItemId).sort(), [23, 25, 31]);
+    assert.equal(f.requests('TriggerHotkeyByName').length, 0);
+    assert.equal(f.changed(), 1);
+  });
+}
 
 for (const [name, options, request, reason] of [
   ['直播中误用预览', { active: true }, { mode: 'preview' }, /取消预览/],

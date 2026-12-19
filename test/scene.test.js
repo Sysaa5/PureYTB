@@ -39,6 +39,30 @@ test('按 URL 和尺寸识别其他电脑的来源，忽略同尺寸字幕、本
   assert.equal(sources.竖屏.sourceName, 'Browser B');
 });
 
+test('自定义字幕只匹配同场景内唯一的浏览器源，不能把主画面当成字幕', async t => {
+  const wide = 'PUREYTB_SUBTITLE_LANDSCAPE';
+  const tall = 'PUREYTB_SUBTITLE_PORTRAIT';
+  for (const key of [wide, tall]) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+  }
+  process.env[wide] = 'Wide CC';
+  process.env[tall] = 'Tall CC';
+  const call = mock({ A: [...pair, 'Wide CC', 'Tall CC'], B: [...pair, 'Wide CC', 'Wide CC'] });
+  const { subtitles } = await inspect(call, base, 'A');
+  assert.equal(subtitles.横屏.sourceName, 'Wide CC');
+  assert.equal(subtitles.竖屏.sourceName, 'Tall CC');
+  assert.deepEqual((await inspect(call, base, 'B')).subtitles, {});
+  process.env[wide] = pair[0];
+  process.env[tall] = pair[1];
+  assert.deepEqual((await inspect(call, base, 'A')).subtitles, {});
+  process.env[wide] = process.env[tall] = 'Wide CC';
+  assert.deepEqual((await inspect(call, base, 'A')).subtitles, {});
+});
+
 test('多个匹配项优先当前节目，显式指定时只用指定场景', async () => {
   const call = mock({ A: pair, B: pair }, 'B');
   assert.equal((await inspect(call, base, '')).sceneName, 'B');

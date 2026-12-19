@@ -156,6 +156,7 @@ function usage() {
 识别尺寸时可加 --cookies-from-browser firefox 使用 Firefox 登录态，或加 --no-cookies-from-browser 禁用。
 用环境变量 PUREYTB_PORT 或 --port 指定端口（默认 8765，需与 OBS 浏览器源地址一致）。
 自动按地址和尺寸匹配 OBS 浏览器源。多个场景匹配时，可设置 PUREYTB_SCENE 指定场景名。
+同一场景下的「横屏字幕」「竖屏字幕」浏览器源会随画面自动显示或隐藏。
 `);
 }
 
@@ -294,8 +295,9 @@ async function cmdCheck() {
     const { call } = obs;
     const { outputActive } = await call('GetStreamStatus');
     say(`✔ OBS 已连接，${outputActive ? '正在推流' : '未推流'}。`);
-    const { sceneName, sources } = await inspect(call, BASE);
+    const { sceneName, sources, subtitles } = await inspect(call, BASE);
     say(`✔ 场景「${sceneName}」，横屏源「${sources.横屏.sourceName}」，竖屏源「${sources.竖屏.sourceName}」。`);
+    say(`字幕联动：横屏「${subtitles.横屏?.sourceName || '未匹配'}」，竖屏「${subtitles.竖屏?.sourceName || '未匹配'}」。`);
     await bridgeHotkey(call, 'start', sceneName);
     await bridgeHotkey(call, 'stop', sceneName);
     await bridgeHotkey(call, 'resize', sceneName);
