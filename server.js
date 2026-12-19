@@ -14,6 +14,9 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const YT = require('./lib/yt');
+const { parseTarget } = require('./lib/target');
+const { getLiveStatus } = require('./lib/twitcasting');
+const { createRelay } = require('./lib/tc-relay');
 const { createMonitor } = require('./lib/auto-stop');
 const { requestPending } = require('./lib/bridge');
 
@@ -34,6 +37,8 @@ const PORT = Number(argValue('--port') || argValue('-p') || process.env.PUREYTB_
 
 const EMPTY_STATE = {
   kind: 'none', // none | video | channel
+  platform: null,
+  uploaderId: null,
   id: null, // 当前播放的视频 ID
   channelUrl: null,
   handle: null,
@@ -46,19 +51,27 @@ const EMPTY_STATE = {
   updatedAt: null,
 };
 
+const relay = createRelay();
 let state = loadState();
-const monitor = createMonitor({ port: PORT, getState: () => state, clear: () => clearTarget(true), log });
+if (state.platform === 'twitcasting') {
+  state.streamSession = relay.restore(state);
+  if (!state.streamSession) state = { ...EMPTY_STATE };
+}
+const monitor = createMonitor({ port: PORT, getState: () => state, clear: () => clearTarget(true), follow: followTwitCasting, log });
 const sseClients = new Set();
 // 只存放当前目标的 OBS 播放回执，不持久化，也不提供任何推流接口。
 const playback = new Map();
 let ticking = false;
+let lastCastLive = 0;
 
 // ---------------------------------------------------------------- 状态
 
 function loadState() {
   try {
     const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-    if (raw && typeof raw === 'object') return { ...EMPTY_STATE, ...raw };
+    if (raw && typeof raw === 'object') {
+      return { ...EMPTY_STATE, ...raw, platform: raw.platform ?? (raw.kind === 'none' ? null : 'youtube') };
+    }
   } catch {
     /* 首次运行或文件损坏 */
   }
@@ -67,20 +80,23 @@ function loadState() {
 
 function saveState() {
   try {
-    fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2) + '\n');
+    const { streamSession, ...saved } = state;
+    fs.writeFileSync(STATE_FILE, JSON.stringify(saved, null, 2) + '\n');
   } catch (err) {
     log('保存 state.json 失败:', err.message);
   }
 }
 
-function applyState(patch, autoClear = false) {
-  if (!autoClear) {
+function applyState(patch, internal = false, activate) {
+  if (!internal) {
     if (monitor.stopping) throw new Error('正在确认自动下播结果，请稍后再切换播放目标。');
     if (requestPending('resize')) throw new Error('OBS 正在切换分辨率，请稍后再切换播放目标。');
-    monitor.cancel();
   }
+  if (activate) patch.streamSession = activate();
+  else if (patch.kind) relay.close();
+  if (!internal) monitor.cancel();
   playback.clear();
-  state = { ...state, ...patch, updatedAt: new Date().toISOString() };
+  state = { ...(patch.kind ? EMPTY_STATE : state), ...patch, updatedAt: new Date().toISOString() };
   saveState();
   broadcast({ type: 'target', state });
   return state;
@@ -105,21 +121,29 @@ function log(...args) {
 // ---------------------------------------------------------------- 切换逻辑
 
 /** 切换目标；返回 { code, body } */
-async function setTarget(rawInput) {
+async function setTarget(rawInput, req) {
   let input = rawInput;
   if (input && typeof input === 'object') input = input.target ?? input.url ?? input.v ?? input.id ?? '';
   input = String(input == null ? '' : input);
 
-  const target = YT.parseTarget(input);
+  const target = parseTarget(input);
   if (!target) {
     return {
       code: 400,
-      body: { ok: false, error: '无法识别的目标，支持视频 ID / watch 链接 / youtu.be / live / @频道 等', input },
+      body: { ok: false, error: '无法识别的目标，请输入 YouTube 视频、频道或 TwitCasting 直播链接。' },
     };
   }
 
-  // 命令行已从 yt-dlp 得到准确的 ID 和元数据，避免频道二次解析到另一场直播。
+  // 优先使用命令行预检得到的场次，避免频道二次解析到另一场直播。
   const probe = rawInput?.probe;
+  if (target.platform === 'twitcasting') {
+    if (!localRequest(req)) return { code: 403, body: { ok: false, error: '请通过本机控制服务切换 TwitCasting 直播。' } };
+    const original = state;
+    const prepared = probe || await relay.prepare(target, null, false);
+    if (original !== state) throw new Error('播放目标已变化，取消本次换源。');
+    const next = selectCast(target, prepared);
+    return { code: 200, body: { ok: true, state: next } };
+  }
   const known = typeof probe?.id === 'string' && YT.ID_RE.test(probe.id) &&
     (target.kind === 'channel' || probe.id === target.id);
   const info = known ? {
@@ -129,7 +153,7 @@ async function setTarget(rawInput) {
   if (target.kind === 'video') {
     const meta = info || await YT.fetchVideoMeta(target.id);
     const next = applyState({
-      kind: 'video',
+      kind: 'video', platform: 'youtube',
       id: target.id,
       channelUrl: null,
       handle: null,
@@ -152,7 +176,7 @@ async function setTarget(rawInput) {
 
   const meta = info || (resolved.id ? await YT.fetchVideoMeta(resolved.id) : null);
   const next = applyState({
-    kind: 'channel',
+    kind: 'channel', platform: 'youtube',
     id: resolved.id || null,
     channelUrl: target.channelUrl,
     handle: target.handle,
@@ -167,6 +191,30 @@ async function setTarget(rawInput) {
   return { code: 200, body: { ok: true, state: next, resolve: resolved } };
 }
 
+function selectCast(target, probe, internal = false) {
+  const next = applyState({
+    kind: 'video', platform: 'twitcasting', id: probe.id, uploaderId: target.uploaderId,
+    input: target.watchUrl, live: true, author: target.uploaderId, follow: target.kind === 'channel',
+    direction: probe.direction,
+  }, internal, () => relay.activate(target, probe));
+  lastCastLive = Date.now();
+  log('切换 TwitCasting ->', next.uploaderId, next.id);
+  return next;
+}
+
+// 接档只更换同一主播的播放器会话，不对 OBS 发起新的推流命令。
+async function followTwitCasting(original, authorized) {
+  const target = parseTarget(original.input);
+  if (target?.kind !== 'channel' || target.platform !== 'twitcasting' || target.uploaderId !== original.uploaderId) return;
+  const probe = await relay.prepare(target, null, false);
+  if (state !== original || !authorized() || probe.id === original.id || requestPending('resize') || requestPending('stop')) return;
+  if (original.direction && original.direction !== probe.direction) {
+    log('TwitCasting 新场次方向改变或无法确认，请重新执行 ytl 换源。');
+    return;
+  }
+  return selectCast(target, probe, true);
+}
+
 function clearTarget(autoClear = false) {
   const next = applyState({ ...EMPTY_STATE, note: null }, autoClear);
   log('已关闭画面');
@@ -177,10 +225,20 @@ function clearTarget(autoClear = false) {
 async function tickFollow() {
   // 自动下播绑定用户选中的单场直播。频道页临时查不到直播时，仍按原 ID 核实。
   if (ticking || monitor.status.enabled || requestPending('resize')) return;
-  if (state.kind !== 'channel' || !state.channelUrl || !state.follow) return;
+  if (!state.follow) return;
+  const cast = state.platform === 'twitcasting';
+  if (cast && (!sseClients.size || monitor.status.status || Date.now() - lastCastLive > 90000)) return;
+  if (!cast && (state.kind !== 'channel' || !state.channelUrl)) return;
   ticking = true;
   const original = state;
   try {
+    if (cast) {
+      const live = await getLiveStatus(original.uploaderId);
+      if (original !== state || !live.live || monitor.status.status) return;
+      if (live.id === original.id) lastCastLive = Date.now();
+      else await followTwitCasting(original, () => !monitor.status.status);
+      return;
+    }
     const r = await YT.resolveChannelLive(state.channelUrl, { timeout: 15000 });
     if (!r.ok || original !== state || monitor.status.enabled) return;
     if (r.id === state.id) {
@@ -298,11 +356,49 @@ async function serveIndex(res, method) {
   }
 }
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || HOST}`);
-  const p = url.pathname.replace(/\/+$/, '') || '/';
+function localRequest(req) {
+  const hosts = [`${HOST}:${PORT}`, `localhost:${PORT}`];
+  return hosts.includes(req.headers.host) &&
+    (!req.headers.origin || req.headers.origin === 'http://' + req.headers.host) &&
+    !['cross-site', 'same-site'].includes(req.headers['sec-fetch-site']);
+}
 
+async function serveTwitCasting(req, res, url, route) {
+  // 保持同源。只接受服务器登记的会话及分片编号，不能传入任意上游 URL。
+  if (!localRequest(req)) return res.writeHead(403).end();
+  if (route === '/api/twitcasting/prepare' && req.method === 'POST') {
+    const { target, direction } = JSON.parse(await readBody(req, 4096));
+    const parsed = parseTarget(target);
+    if (parsed?.platform !== 'twitcasting') return sendJson(res, 400, { ok: false, error: 'TwitCasting 地址无效。' });
+    const original = state;
+    const probe = await relay.prepare(parsed, direction);
+    if (state !== original) throw new Error('播放目标已改变，取消本次换源。');
+    return sendJson(res, 200, { ok: true, probe });
+  }
+  if (req.method !== 'GET') return res.writeHead(405).end();
+  const session = url.searchParams.get('session');
+  const hls = relay.get(session);
+  if (!hls) return res.writeHead(410).end();
+  const segment = route.match(/^\/api\/twitcasting\/segment\/([a-zA-Z0-9_-]{24})$/);
+  if (!segment && route !== '/api/twitcasting/playlist.m3u8') return res.writeHead(404).end();
   try {
+    const { data, type } = segment ? await hls.segment(segment[1]) :
+      { data: await hls.playlist(), type: 'application/vnd.apple.mpegurl' };
+    if (hls !== relay.get(session)) return res.writeHead(410).end();
+    res.writeHead(200, {
+      'Content-Type': type, 'Content-Length': Buffer.byteLength(data), 'Cache-Control': 'no-store',
+      'Cross-Origin-Resource-Policy': 'same-origin', 'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(data);
+  } catch (error) {
+    res.writeHead(error.code === 'TC_SEGMENT_NOT_FOUND' ? 404 : 502).end();
+  }
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, `http://${HOST}:${PORT}`);
+    const p = url.pathname.replace(/\/+$/, '') || '/';
     if (req.method === 'OPTIONS') {
       cors(res);
       res.writeHead(204).end();
@@ -312,6 +408,12 @@ const server = http.createServer(async (req, res) => {
     if (p === '/' || p === '/index.html' || p === '/player') {
       return serveIndex(res, req.method);
     }
+    if (p === '/vendor/hls.min.js') {
+      const js = await fsp.readFile(path.join(ROOT, 'vendor', 'hls.min.js'));
+      res.writeHead(200, { 'Content-Type': 'application/javascript', 'Content-Length': js.length, 'Cache-Control': 'no-cache' });
+      return res.end(js);
+    }
+    if (p.startsWith('/api/twitcasting/')) return await serveTwitCasting(req, res, url, p);
 
     if (p === '/favicon.ico') {
       cors(res);
@@ -322,7 +424,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/health') {
       return sendJson(res, 200, {
         ok: true, app: APP_NAME, port: PORT, targets: sseClients.size, playback: true,
-        serverId: monitor.serverId, autoStop: monitor.status,
+        serverId: monitor.serverId, autoStop: monitor.status, twitcasting: true,
       });
     }
 
@@ -336,14 +438,15 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 403, { ok: false });
         }
         const report = JSON.parse(await readBody(req, 1024));
-        if (state.id && report.id === state.id && report.updatedAt === state.updatedAt &&
+        if (state.id && (report.platform ?? 'youtube') === state.platform &&
+            report.id === state.id && report.updatedAt === state.updatedAt &&
             ['1920x1080', '1080x1920'].includes(report.size)) {
           playback.set(report.size, { playing: report.playing === true, error: Number(report.error) || 0, at: Date.now() });
         }
       }
       const report = playback.get(url.searchParams.get('size'));
       return sendJson(res, 200, {
-        id: state.id, updatedAt: state.updatedAt,
+        platform: state.platform, id: state.id, updatedAt: state.updatedAt,
         ...(report && Date.now() - report.at < 3000 ? report : {}),
       });
     }
@@ -354,12 +457,12 @@ const server = http.createServer(async (req, res) => {
 
     if (p === '/api/target') {
       if (req.method === 'POST' || req.method === 'PUT') {
-        const result = await setTarget(bodyToInput(await readBody(req)));
+        const result = await setTarget(bodyToInput(await readBody(req)), req);
         return sendJson(res, result.code, result.body);
       }
       const v = url.searchParams.get('v') || url.searchParams.get('url') || url.searchParams.get('target');
       if (!v) return sendJson(res, 400, { ok: false, error: '缺少参数，例如 /api/target?v=VIDEO_ID' });
-      const result = await setTarget(v);
+      const result = await setTarget(v, req);
       return sendJson(res, result.code, result.body);
     }
 
@@ -367,7 +470,7 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/set') {
       const v = url.searchParams.get('v') || url.searchParams.get('url') || url.searchParams.get('target');
       if (!v) return sendJson(res, 400, { ok: false, error: '缺少参数，例如 /api/set?v=VIDEO_ID' });
-      const result = await setTarget(v);
+      const result = await setTarget(v, req);
       return sendJson(res, result.code, result.body);
     }
 
@@ -380,6 +483,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 409, { ok: false, error: '正在调整 OBS 输出或确认下播，请稍后再试。' });
       }
       monitor.cancel();
+      relay.close();
       sendJson(res, 200, { ok: true, message: '控制服务已停止' });
       log('收到停止指令，服务退出');
       setTimeout(() => process.exit(0), 150).unref();
@@ -388,8 +492,13 @@ const server = http.createServer(async (req, res) => {
 
     if (p === '/api/resolve') {
       const q = url.searchParams.get('q') || url.searchParams.get('target') || '';
-      const target = YT.parseTarget(q);
+      const target = parseTarget(q);
       if (!target) return sendJson(res, 400, { ok: false, error: '无法识别', input: q });
+      if (target.platform === 'twitcasting') {
+        const live = await getLiveStatus(target.uploaderId);
+        const matches = live.live && (!target.id || live.id === target.id);
+        return sendJson(res, 200, { ok: true, target, resolve: { id: matches ? live.id : null, live: matches } });
+      }
       if (target.kind === 'video') return sendJson(res, 200, { ok: true, target });
       const resolved = await YT.resolveChannelLive(target.channelUrl);
       return sendJson(res, 200, { ok: true, target, resolve: resolved });

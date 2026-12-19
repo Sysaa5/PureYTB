@@ -37,7 +37,8 @@ function makeHint() {
 }
 
 /**
- * @param {{ protocol?: string, search?: string, state?: object|null, fetchFails?: boolean, obs?: boolean }} opts
+ * @param {{ protocol?: string, search?: string, state?: object|null, fetchFails?: boolean, obs?: boolean,
+ *           deferHls?: boolean, nativeHls?: boolean, blockAutoplay?: boolean }} opts
  */
 function boot(opts = {}) {
   const frame = makeFrame();
@@ -45,6 +46,48 @@ function boot(opts = {}) {
   const sources = [];
   const players = [];
   const reports = [];
+  const scripts = [], videos = [], streams = [];
+  const timers = new Set();
+  let now = 0;
+  function schedule(fn, delay, repeat) {
+    const timer = { fn, delay, repeat, at: now + delay };
+    timers.add(timer);
+    return timer;
+  }
+  function advance(seconds = 1) {
+    for (let i = 0; i < seconds; i++) {
+      now += 1000;
+      for (const timer of timers) {
+        if (timer.at > now) continue;
+        if (timer.repeat) timer.at += timer.delay;
+        else timers.delete(timer);
+        timer.fn();
+      }
+    }
+  }
+  class FakeHls {
+    static isSupported() { return !opts.nativeHls; }
+    static Events = { ERROR: 'error' };
+    static ErrorTypes = { NETWORK_ERROR: 'network' };
+    constructor() { streams.push(this); }
+    on(event, handler) { this[event] = handler; }
+    loadSource(url) { this.url = url; }
+    attachMedia(video) { this.video = video; }
+    destroy() { this.destroyed = true; }
+  }
+  function makeVideo() {
+    return Object.assign(makeFrame(), {
+      paused: true, currentTime: 0, readyState: 0, videoWidth: 1280, videoHeight: 720,
+      canPlayType() { return 'maybe'; },
+      async play() {
+        if (opts.blockAutoplay) throw { name: 'NotAllowedError' };
+        this.paused = false;
+      },
+      pause() { this.paused = true; },
+      load() {},
+      remove() { this.removed = true; },
+    });
+  }
   const state = opts.state === undefined ? { kind: 'video', id: 'AAAAAAAAAAA' } : opts.state;
 
   class FakeEventSource {
@@ -70,14 +113,18 @@ function boot(opts = {}) {
     JSON,
     Number,
     String,
-    setTimeout: () => 0,
-    clearTimeout: () => {},
-    setInterval: () => 0,
+    Date: { now: () => now },
+    setTimeout: (fn, delay) => schedule(fn, delay, false),
+    clearTimeout: timer => timers.delete(timer),
+    setInterval: (fn, delay) => schedule(fn, delay, true),
     document: {
       getElementById: (id) => (id === 'player' ? frame : hint),
-      createElement: () => ({}), head: { appendChild() {} },
+      createElement: tag => tag === 'video' ? makeVideo() : {},
+      head: { appendChild(script) { scripts.push(script); } },
+      body: { insertBefore(video) { videos.push(video); } },
     },
     window: {
+      Hls: opts.deferHls ? undefined : FakeHls,
       obsstudio: opts.obs ? {} : null, innerWidth: 1080, innerHeight: 1920,
       YT: { Player: class {
         constructor(el, { events }) {
@@ -100,7 +147,7 @@ function boot(opts = {}) {
   };
   vm.createContext(sandbox);
   vm.runInContext(INLINE_SCRIPT, sandbox);
-  return { frame, hint, sources, sandbox, players, reports };
+  return { frame, hint, sources, sandbox, players, reports, videos, streams, scripts, advance, FakeHls };
 }
 
 const tick = () => new Promise((r) => setImmediate(r));
@@ -135,6 +182,149 @@ test('OBS 回执只确认当前视频和当前切换，忽略旧播放器的迟�
   next.getVideoUrl = () => 'https://youtu.be/AAAAAAAAAAA';
   next.events.onStateChange({ target: next, data: 1 });
   assert.equal(reports[2].playing, false);
+});
+
+const twit = {
+  kind: 'video', platform: 'twitcasting', uploaderId: 'c:example', id: '123456789',
+  streamSession: 'session+one/=', updatedAt: 'first',
+};
+const playlist = '/api/twitcasting/playlist.m3u8?session=session%2Bone%2F%3D';
+
+test('TwitCasting 有声播放，OBS 每秒仅在播放时间前进时确认就绪', async () => {
+  const { frame, videos, streams, sources, reports, players, advance, sandbox } = boot({ obs: true, state: twit });
+  await tick();
+  const video = videos[0];
+  assert.equal(frame.style.display, 'none');
+  assert.equal(streams[0].url, playlist);
+  assert.equal(streams[0].video, video);
+  assert.ok(video.autoplay && video.playsInline && !video.muted && !video.controls);
+  sources[0].emit(twit);
+  sandbox.window.onYouTubeIframeAPIReady();
+  assert.equal(players.length, 0);
+  assert.equal(streams.length, 1);
+  advance();
+  assert.equal(reports[0].playing, false);
+  video.readyState = 4;
+  video.oncanplay();
+  video.onplaying();
+  advance();
+  assert.equal(reports[1].playing, false);
+  video.videoWidth = 0;
+  video.currentTime = 1;
+  advance();
+  assert.equal(reports[2].playing, false, '仅有音频不足以确认画面就绪');
+  video.videoWidth = 1280;
+  video.currentTime++;
+  advance();
+  assert.deepEqual(reports[3], {
+    platform: 'twitcasting', id: twit.id, updatedAt: twit.updatedAt, playing: true, size: '1080x1920', error: 0,
+  });
+  advance();
+  assert.equal(reports.at(-1).playing, false);
+  video.onwaiting();
+  video.currentTime++;
+  advance();
+  assert.equal(reports.at(-1).playing, false);
+});
+
+test('同 ID 跨平台或会话切换，销毁旧播放器并忽略迟到事件', async () => {
+  const yt = { id: '12345678901', updatedAt: 'yt' };
+  const { players, streams, sources, reports } = boot({ obs: true, state: yt });
+  await tick();
+  sources[0].emit({ ...twit, id: yt.id });
+  await tick();
+  assert.ok(players[0].destroyed);
+  players[0].events.onError({ target: players[0], data: 150 });
+  const oldWaiting = streams[0].video.onwaiting;
+  sources[0].emit({ ...twit, id: yt.id, streamSession: 'second' });
+  await tick();
+  assert.ok(streams[0].destroyed && streams[0].video.removed);
+  assert.equal(streams[0].video.onwaiting, null);
+  assert.match(streams[1].url, /session=second$/);
+  oldWaiting();
+  streams[0].error(null, { fatal: true });
+  sources[0].emit(yt);
+  assert.ok(streams[1].destroyed && streams[1].video.removed);
+  assert.equal(reports.length, 0);
+  assert.match(players[1].frame.src, /embed\/12345678901\?/);
+  assert.notEqual(players[1].frame.style.display, 'none');
+});
+
+test('HLS 加载晚于换台时不会启动旧场次', async () => {
+  const { scripts, sources, streams, videos, sandbox, FakeHls } = boot({ state: twit, deferHls: true });
+  await tick();
+  assert.equal(scripts[0].src, '/vendor/hls.min.js');
+  sources[0].emit({ kind: 'none', id: null });
+  sandbox.window.Hls = FakeHls;
+  scripts[0].onload();
+  await tick();
+  assert.equal(streams.length, 0);
+  assert.ok(videos[0].removed);
+});
+
+test('停滞或致命网络错误只重试同一清单，关闭画面后停止重试', async () => {
+  const { streams, sources, reports, advance } = boot({ obs: true, state: twit });
+  await tick();
+  streams[0].error(null, { fatal: false, type: 'network' });
+  assert.ok(!streams[0].destroyed);
+  advance(15);
+  await tick();
+  assert.ok(streams[0].destroyed);
+  assert.equal(streams[1].url, playlist);
+  streams[1].error(null, { fatal: true, type: 'network' });
+  advance(4);
+  await tick();
+  assert.equal(streams[2].url, playlist);
+  assert.ok(reports.every(r => !r.playing && !r.error));
+  streams[2].error(null, { fatal: true, type: 'network' });
+  assert.equal(reports.at(-1).error, 2);
+  advance(6);
+  await tick();
+  const video = streams[3].video;
+  video.readyState = 4;
+  video.oncanplay();
+  video.onplaying();
+  video.currentTime = 1;
+  advance();
+  assert.ok(reports.at(-1).playing);
+  assert.equal(reports.at(-1).error, 0);
+  streams[3].error(null, { fatal: true, type: 'network' });
+  assert.equal(reports.at(-1).error, 0);
+  sources[0].emit({ kind: 'none', id: null });
+  advance(20);
+  await tick();
+  assert.equal(streams.length, 4);
+});
+
+test('浏览器原生 HLS 预览允许点击恢复有声播放，不向 OBS 发回执', async () => {
+  const opts = { state: twit, nativeHls: true, blockAutoplay: true };
+  const { videos, streams, hint, reports, advance } = boot(opts);
+  await tick();
+  const video = videos[0];
+  assert.equal(video.src, playlist);
+  assert.equal(streams.length, 0);
+  video.oncanplay();
+  await tick();
+  assert.match(hint.innerHTML, /点击/);
+  opts.blockAutoplay = false;
+  hint.onclick();
+  assert.ok(!video.paused && !video.muted);
+  video.onplaying();
+  video.readyState = 4;
+  video.currentTime = 1;
+  advance();
+  assert.equal(hint.style.display, 'none');
+  assert.equal(reports.length, 0);
+});
+
+test('TwitCasting 缺少会话时显示提示并回报错误', async () => {
+  const { hint, streams, reports, advance } = boot({ obs: true, state: { ...twit, streamSession: null } });
+  await tick();
+  advance();
+  assert.equal(streams.length, 0);
+  assert.match(hint.innerHTML, /会话/);
+  assert.equal(reports[0].playing, false);
+  assert.equal(reports[0].error, 4);
 });
 
 test('收到 SSE 消息立即换台', async () => {

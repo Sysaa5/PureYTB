@@ -5,25 +5,28 @@ const assert = require('node:assert/strict');
 const { createEndCheck } = require('../lib/end-check');
 
 const id = 'AAAAAAAAAAA';
+const cast = { platform: 'twitcasting', id: '123456789', uploaderId: 'c:example' };
 
 function fixture(options = {}) {
   let time = 0;
   let next;
   const calls = [];
+  const videoId = options.id ?? id;
+  async function query(...args) {
+    calls.push(args);
+    if (next instanceof Error) throw next;
+    return typeof next === 'string' ? { id: videoId, live_status: next } : next;
+  }
   const check = createEndCheck({
     id, liveStatus: 'is_live', now: () => time, ...options,
-    async probe(...args) {
-      calls.push(args);
-      if (next instanceof Error) throw next;
-      return typeof next === 'string' ? { id, live_status: next } : next;
-    },
+    probe: query, getLiveStatus: query,
   });
   return {
     calls,
     async expect(value, status, elapsed = 30_000) {
       time += elapsed;
       next = value;
-      assert.deepEqual(await check.poll(), { id, status, ended: status === 'ended' });
+      assert.deepEqual(await check.poll(), { id: videoId, status, ended: status === 'ended' });
     },
   };
 }
@@ -115,4 +118,55 @@ test('不接受频道链接和无效视频 ID', () => {
   for (const invalid of ['@channel', 'https://youtube.com/@test/live', '', undefined, 12345678910]) {
     assert.throws(() => createEndCheck({ id: invalid }), /视频 ID/);
   }
+});
+
+test('TwitCasting 用原主播查询，先确认在播再间隔 30 秒复核同场结束', async () => {
+  const f = fixture({ ...cast, liveStatus: undefined });
+  const offline = { id: cast.id, live: false };
+  await f.expect({ id: cast.id, live: true }, 'live');
+  await f.expect(offline, 'confirming');
+  await f.expect(offline, 'confirming', 29_999);
+  await f.expect(offline, 'ended', 1);
+  assert.equal(f.calls.length, 4);
+  for (const args of f.calls) assert.deepEqual(args, [cast.uploaderId]);
+});
+
+test('TwitCasting 未见过在播时，即使多次查到离线也不下播', async () => {
+  const f = fixture({ ...cast, liveStatus: undefined });
+  await f.expect({ id: cast.id, live: false }, 'ignored');
+  await f.expect({ id: cast.id, live: false }, 'ignored');
+  assert.equal(f.calls.length, 1);
+});
+
+test('TwitCasting 断流、异常、错误类型、缺失 ID 和恢复直播清空上次确认', async () => {
+  const offline = { id: cast.id, live: false };
+  for (const value of [
+    new Error('timeout'), new Error('403'), new Error('404'), null, {}, { live: false },
+    { id: Number(cast.id), live: false }, { id: 'bad', live: false }, { id: cast.id },
+    { id: cast.id, live: 0 }, { id: cast.id, live: 'false' }, { id: cast.id, live_status: 'was_live' },
+    { id: cast.id, live: true },
+  ]) {
+    const f = fixture(cast);
+    await f.expect(offline, 'confirming');
+    await f.expect(value, value?.live === true ? 'live' : 'unknown');
+    await f.expect(offline, 'confirming');
+    await f.expect(offline, 'ended');
+  }
+});
+
+test('TwitCasting 发现同主播新场次就停用旧检查器，即使新场次已结束', async () => {
+  for (const live of [true, false]) {
+    const f = fixture(cast);
+    await f.expect({ id: cast.id, live: false }, 'confirming');
+    await f.expect({ id: '987654321', live }, 'changed');
+    await f.expect({ id: cast.id, live: false }, 'changed');
+    assert.equal(f.calls.length, 2);
+  }
+});
+
+test('拒绝未知平台、无效 TwitCasting 场次或缺失主播', () => {
+  for (const patch of [{ id }, { id: 123456789 }, { uploaderId: '' }, { uploaderId: undefined }]) {
+    assert.throws(() => createEndCheck({ ...cast, ...patch }), /TwitCasting/);
+  }
+  assert.throws(() => createEndCheck({ platform: 'other', id }), /平台/);
 });

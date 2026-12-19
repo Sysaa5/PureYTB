@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>OBS 纯净 YouTube 直播播放器</title>
+    <title>OBS 纯净直播播放器 · YouTube / TwitCasting</title>
     <style>
         /* 彻底清除所有边距和滚动条 */
         * {
@@ -16,11 +16,12 @@
             overflow: hidden;  /* 禁止滚动条 */
             background: #000;  /* 黑底 */
         }
-        iframe {
+        iframe, video {
             width: 100%;
             height: 100%;
             border: none;
             display: block;
+            object-fit: contain;
         }
         #hint {
             position: absolute;
@@ -70,6 +71,9 @@
         var connected = false;
         var monitor = typeof window !== 'undefined' && window.obsstudio && location.protocol === 'http:';
         var player = null;
+        var youtubeScript = null;
+        var twit = null;
+        var hlsLoader = null;
         var updatedAt = null;
         var playbackError = 0;
 
@@ -85,21 +89,33 @@
         }
 
         // 仅由 OBS 里的实际播放器回报状态，普通浏览器预览不参与开播判断。
-        function reportPlayback() {
-            if (!player || !currentId || !updatedAt) return;
-            var playing = player.getPlayerState && player.getPlayerState() === 1 &&
-                idFromText(player.getVideoUrl()) === currentId;
+        function reportPlayback(playing) {
+            if (!monitor || !currentId || !updatedAt) return;
+            if (!twit) {
+                if (!player) return;
+                playing = player.getPlayerState && player.getPlayerState() === 1 &&
+                    idFromText(player.getVideoUrl()) === currentId;
+            }
             fetch('/api/playback', {
                 method: 'POST',
                 body: JSON.stringify({
-                    id: currentId, updatedAt: updatedAt, playing: !!playing, error: playbackError,
+                    platform: twit ? 'twitcasting' : undefined,
+                    id: currentId, updatedAt: updatedAt, playing: !!playing && !playbackError, error: playbackError,
                     size: window.innerWidth + 'x' + window.innerHeight
                 })
             }).catch(function () {});
         }
 
         function observePlayer() {
-            if (!monitor || player || !currentId || !window.YT || !window.YT.Player) return;
+            if (!monitor || twit || player || !currentId) return;
+            if (!window.YT || !window.YT.Player) {
+                if (youtubeScript) return;
+                youtubeScript = document.createElement('script');
+                youtubeScript.src = 'https://www.youtube.com/iframe_api';
+                youtubeScript.onerror = function () { youtubeScript = null; };
+                document.head.appendChild(youtubeScript);
+                return;
+            }
             player = new window.YT.Player(frame, { events: {
                 onError: function (event) {
                     if (event.target !== player) return;
@@ -114,13 +130,133 @@
             } });
         }
 
-        if (monitor) {
-            window.onYouTubeIframeAPIReady = observePlayer;
-            var script = document.createElement('script');
-            script.src = 'https://www.youtube.com/iframe_api';
-            document.head.appendChild(script);
-            setInterval(reportPlayback, 1000);
+        if (monitor) window.onYouTubeIframeAPIReady = observePlayer;
+
+        function loadHls() {
+            if (window.Hls) return Promise.resolve(window.Hls);
+            if (!hlsLoader) hlsLoader = new Promise(function (resolve, reject) {
+                var script = document.createElement('script');
+                script.src = API + '/vendor/hls.min.js';
+                script.onload = function () {
+                    if (window.Hls) resolve(window.Hls);
+                    else reject();
+                };
+                script.onerror = function () {
+                    script.remove();
+                    reject();
+                };
+                document.head.appendChild(script);
+            }).catch(function (error) {
+                hlsLoader = null;
+                throw error;
+            });
+            return hlsLoader;
         }
+
+        function playTwitCasting(session) {
+            var stream = twit = { session: session };
+            frame.style.display = 'none';
+            if (!session) {
+                playbackError = 4;
+                showHint('TwitCasting 播放会话缺失，请重新运行 ytl 指定该场直播。');
+                return;
+            }
+            var url = API + '/api/twitcasting/playlist.m3u8?session=' + encodeURIComponent(session);
+            var failures = 0;
+
+            function open() {
+                if (twit !== stream) return;
+                var video = document.createElement('video');
+                var hls, started = false, position = 0, lastProgress = Date.now();
+                video.autoplay = video.playsInline = true;
+                video.muted = false;
+                document.body.insertBefore(video, hint);
+
+                function active() { return twit === stream && stream.video === video; }
+                stream.video = video;
+                stream.close = function () {
+                    stream.video = null;
+                    video.oncanplay = video.onplaying = video.onwaiting = video.onpause = video.onended = video.onerror = null;
+                    hideHint();
+                    if (hls) hls.destroy();
+                    video.pause();
+                    video.removeAttribute('src');
+                    video.load();
+                    video.remove();
+                };
+                // 重建播放器仍只请求原会话，过期的分片或旧播放器事件不能带到下一场。
+                function retry(code) {
+                    if (!active()) return;
+                    stream.close();
+                    failures++;
+                    playbackError = failures >= 3 ? code : 0;
+                    reportPlayback(false);
+                    stream.timer = setTimeout(open, Math.min(15000, 2000 * failures));
+                }
+                video.onerror = function () { retry(video.error && video.error.code === 2 ? 2 : 3); };
+                video.onplaying = function () {
+                    if (!active()) return;
+                    started = true;
+                    position = video.currentTime;
+                    hideHint();
+                };
+                video.onwaiting = video.onpause = video.onended = function () {
+                    if (!active()) return;
+                    started = false;
+                    reportPlayback(false);
+                };
+                // 普通浏览器可能要求一次用户点击才允许有声播放。
+                video.oncanplay = function play() {
+                    if (!active() || !video.paused) return;
+                    video.play().catch(function (error) {
+                        if (!active() || error.name === 'AbortError') return;
+                        if (error.name !== 'NotAllowedError') return retry(3);
+                        playbackError = 1;
+                        showHint('点击播放 TwitCasting 直播');
+                        hint.onclick = play;
+                        reportPlayback(false);
+                    });
+                };
+                // 清单加载成功或媒体就绪均不足以开播，需确认播放时间实际前进。
+                stream.progress = function () {
+                    var moving = started && video.videoWidth > 0 && video.videoHeight > 0 &&
+                        !video.paused && !video.ended && !video.seeking &&
+                        !video.error && video.readyState >= 2 && video.currentTime > position;
+                    position = video.currentTime;
+                    if (moving) {
+                        failures = playbackError = 0;
+                        lastProgress = Date.now();
+                    } else if (playbackError !== 1 && Date.now() - lastProgress > 12000) {
+                        retry(2);
+                    }
+                    return moving;
+                };
+                loadHls().then(function (Hls) {
+                    if (!active()) return;
+                    if (!Hls.isSupported()) {
+                        if (video.canPlayType('application/vnd.apple.mpegurl')) {
+                            video.src = url;
+                            return;
+                        }
+                        stream.close();
+                        playbackError = 4;
+                        showHint('当前浏览器不支持 TwitCasting 直播播放。');
+                        return;
+                    }
+                    hls = new Hls({ backBufferLength: 30 });
+                    hls.on(Hls.Events.ERROR, function (_, data) {
+                        if (data.fatal) retry(data.type === Hls.ErrorTypes.NETWORK_ERROR ? 2 : 3);
+                    });
+                    hls.loadSource(url);
+                    if (active()) hls.attachMedia(video);
+                }).catch(function () { retry(4); });
+            }
+            open();
+        }
+
+        setInterval(function () {
+            reportPlayback(twit && twit.video && twit.progress());
+        }, 1000);
 
         function escapeHtml(s) {
             return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -134,11 +270,19 @@
         }
 
         function hideHint() {
+            hint.onclick = null;
             hint.style.display = 'none';
             hint.innerHTML = '';
         }
 
         function stopPlayer() {
+            if (twit) {
+                clearTimeout(twit.timer);
+                if (twit.video) twit.close();
+                twit = null;
+                frame.style.display = '';
+                hint.onclick = null;
+            }
             if (player) {
                 // 旧实例的事件不能被当成下一场直播的播放回执。
                 var old = player;
@@ -166,13 +310,18 @@
             }
 
             if (state.id) {
-                if (state.id !== currentId) {
-                    if (player) stopPlayer();
+                var isTwit = state.platform === 'twitcasting';
+                if (state.id !== currentId || isTwit !== !!twit || (isTwit && state.streamSession !== twit.session)) {
+                    stopPlayer();
+                    hideHint();
                     currentId = state.id;
-                    frame.src = embedUrl(state.id);
-                    observePlayer();
+                    if (isTwit) {
+                        playTwitCasting(state.streamSession);
+                    } else {
+                        frame.src = embedUrl(state.id);
+                        observePlayer();
+                    }
                 }
-                hideHint();
                 return;
             }
 

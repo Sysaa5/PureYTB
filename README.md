@@ -1,12 +1,12 @@
-# PureYTB —— OBS 里用命令行切台的 YouTube 直播播放器
+# PureYTB —— 在 OBS 里切换 YouTube 和 TwitCasting 直播
 
-一个给 OBS「浏览器源」用的极简 YouTube 播放页，加上一个本地控制服务，让你**在命令行一条命令就换掉正在播的直播**，OBS 那边不用点、不用刷新、不用改地址。
+用 `ytl live <链接>` 开播，直播中用 `ytl <链接>` 在 YouTube 和 TwitCasting 之间换源。两个平台共用原来的 OBS 横屏、竖屏浏览器源和字幕，无需改地址。
 
 ```
 ytl https://www.youtube.com/live/xxxxxxxxxxx     ← 命令行切台
         │
         ▼
-本地控制服务 127.0.0.1:8765（Node，零依赖）
+本地控制服务 127.0.0.1:8765（Node，无需 npm install）
         │  SSE 推送
         ▼
 OBS 浏览器源 http://127.0.0.1:8765/   ← 地址永远不变，画面当场换掉
@@ -22,7 +22,7 @@ ytl yyyyyyyyyyy
 ytl stop
 ```
 
-首次开播会启动本地播放器，通过 `yt-dlp` 识别尺寸，打开或复用 OBS，自动找到对应的场景和浏览器源。OBS 内的 YouTube 播放器确认正在播放后，才会调用 B 站脚本的「开始直播并复制推流码」。终端看到 OBS 正在发送数据后才报告推流成功。B 站脚本会像手动点击时一样把推流码写入剪贴板。
+首次开播会启动本地播放器，识别视频方向，打开或复用 OBS，自动找到对应的场景和浏览器源。OBS 内的播放器确认正在播放后，才会调用 B 站脚本的「开始直播并复制推流码」。终端看到 OBS 正在发送数据后才报告推流成功。B 站脚本会像手动点击时一样把推流码写入剪贴板。
 
 | 用途 | 命令 |
 | --- | --- |
@@ -40,9 +40,26 @@ ytl stop
 - **开播前**，横屏使用 1920×1080，竖屏使用 1080×1920。预演也会实际调整 OBS 的画布、输出和源，但不会开播。OBS 改画布时会按自身规则调整其他场景的布局。
 - **直播中**，`ytl 新视频ID` 和 `ytl live 新视频ID` 都会按对应的 OBS 浏览器源尺寸调整输出。横屏 720p 换到横屏 1080p 时，只要 OBS 已输出 1920×1080，就持续推流。横竖屏互换时，先等新源开始播放，再短暂停推，调整画布和输出，并沿用当前推流配置恢复发送。期间脚本暂时关闭 B 站开关播联动，恢复后还原原设置。观众可能看到短暂缓冲。
 - **切换失败时**，录制、回放缓存或虚拟摄像机占用画布，或 OBS 缺少新版切换热键，命令会在换源前提示。若分辨率设置失败，程序会尝试按原尺寸恢复推流。若提示未确认恢复，请立即检查 OBS 和直播间。切换期间请等命令完成再操作。
-- **普通预览**，未推流时 `ytl 视频ID` 只切播放器，不启动 OBS。只有显式的 `ytl live` 可以开播。普通视频、可播放的回放也能作为单场输入，请确认链接。频道形式如 `ytl live "@频道名/live"` 要求当前有直播，后续后台频道跟随只更新播放器。
+- **普通预览**，未推流时 `ytl <链接>` 只切播放器，不启动 OBS。只有显式的 `ytl live` 可以开播。YouTube 普通视频、可播放的回放也能作为单场输入，请确认链接。频道形式如 `ytl live "@频道名/live"` 要求当前有直播，后续后台频道跟随只更新播放器。
 - **关播**，保持 OBS 打开并选中用于转播的场景，执行 `ytl stop`。命令会等待 OBS 停推，再检查 B 站脚本当前登录账号的直播间。即使 OBS 已经停推，房间仍在直播时也会调用「结束直播」。如果原脚本已联动下播，会跳过重复请求。
 - **关播结果**，确认 OBS 已停推且 B 站已下播后，才清空播放目标和频道跟随。OBS 和本地控制服务会保留。若未确认下播，请检查 B 站直播间，必要时用原脚本结束直播。`ytl off` 仅清空播放器，`ytl shutdown` 仅停止本地服务。
+
+### TwitCasting 公开直播
+
+将示例中的 `c:example` 换成主播主页路径，保留实际的 `c:` 或 `g:` 前缀。请粘贴完整链接，裸 ID 和 `@频道名` 仍按 YouTube 处理。
+
+| 用途 | 命令 |
+| --- | --- |
+| 在 OBS 里预演，不开播 | `ytl live "https://twitcasting.tv/c:example" --preview` |
+| 用主播当前直播开播并监测结束 | `ytl live "https://twitcasting.tv/c:example" --auto-stop` |
+| 直播中换到指定场次 | `ytl "https://twitcasting.tv/c:example/movie/123456789"` |
+| 手动指定为竖屏 | `ytl live "https://twitcasting.tv/c:example" --portrait` |
+| 换回 YouTube | `ytl "https://www.youtube.com/live/xxxxxxxxxxx"` |
+
+- **主播主页**要求当前已开播。播放期间如果同一主播短时间内重开，程序会尝试接续方向相同的新场次。只在距上次确认直播中不超过 90 秒且尚未关播时尝试。新场次方向变化或无法核实时，重新运行 `ytl "<主播主页>"` 换源。
+- **单场链接**只播指定场次。已结束的场次不会自动跳到主播的新直播。输入离线或不匹配的链接时，保留当前播放目标。
+- 支持可公开播放的 HLS 视频直播。暂不支持回放、纯音频电台、密码房、会员或付费内容。控制服务通过 TwitCasting 网页的公开接口查询直播，该接口可能随平台更新而变化。
+- 本地服务中转直播清单和分片。上游临时地址和播放 Cookie 只保存在内存中。播放器按需加载随仓库分发的 [hls.js 1.7.5](https://github.com/video-dev/hls.js/releases/tag/v1.7.5)，许可见 [hls.LICENSE](vendor/hls.LICENSE) 和 [Apache 2.0](vendor/Apache-2.0.txt)。
 
 ### 字幕联动
 
@@ -58,16 +75,17 @@ ytl check
 
 ### 自动下播
 
-默认关闭。开播或直播中换源时加 `--auto-stop` 即可启用，可以关闭命令行窗口，保留 OBS 和后台控制服务。后续 `ytl 新视频ID` 会沿用开关，为新视频重新确认状态。用 `ytl 新视频ID --no-auto-stop` 关闭，也可传当前 ID。用 `ytl status` 查看监测状态。
+默认关闭。开播或直播中换源时加 `--auto-stop` 即可启用，可以关闭命令行窗口，保留 OBS 和后台控制服务。后续 `ytl <新链接>` 跨平台换源时也会沿用开关，为新场次重新确认状态。用 `ytl <链接> --no-auto-stop` 关闭，也可传当前链接。用 `ytl status` 查看监测状态。
 
-- 监测固定查询本次选中的 YouTube 视频 ID。使用频道链接时，启用期间暂停频道跟随，避免自动跳到下一场。普通视频、回放不会触发下播。
+- **TwitCasting** 每 30 秒核对一次主播及场次。同一场次连续两次明确返回 `live: false`，且 OBS 仍在推流、场景和目标源匹配时才关播。主播主页接续新场次后会重置结束确认。若场次变化且未接续，监测会取消并保留推流，请用 `ytl <链接> --auto-stop` 重新换源并监测，或用 `ytl stop` 关播。
+- **YouTube** 固定查询本次选中的视频 ID。使用频道链接时，启用期间暂停频道跟随，避免自动跳到下一场。普通视频、回放不会触发下播。
 - 先通过 `yt-dlp` 确认该视频正在直播（`is_live`），随后约每分钟查询一次。第一次查到 `post_live` 或 `was_live` 后，等待 32 秒再查。连续两次确认结束，且 OBS 仍在推流、场景和目标源匹配时，才会执行与 `ytl stop` 相同的流程。若使用 `--portrait` 或 `--landscape` 跳过尺寸查询，后台会单独确认直播状态。
 - 播放器卡住、播放报错或失去回执都不会触发关播。登录验证、超时、视频不可访问和不明确的查询结果会中断连续确认，继续推流并等待下一次查询。若源已结束但 YouTube 一直无法提供明确状态（例如转为私密），请手动执行 `ytl stop`。遇到风控可能仍需手动刷新播放器。
 - 自动下播只对本次推流有效。手动停推、OBS 连接断开、`ytl off`、`ytl shutdown` 或通过 HTTP 改目标都会撤销监测。重启服务不会恢复旧授权。监测期间请保持 B 站脚本使用同一账号和直播间。
 
 ### 本机联动配置
 
-联动使用 Windows、Node.js 22+、PATH 中的 `yt-dlp` 和 OBS WebSocket 5。无需安装 npm 包。
+联动使用 Windows、Node.js 22+ 和 OBS WebSocket 5。无需安装 npm 包。YouTube 自动识别和自动下播需要 `yt-dlp`。TwitCasting 自动识别方向需要 FFmpeg 自带的 `ffprobe`，在终端运行 `ffprobe -version` 可检查 PATH。缺少它时，开播或换源可手动加 `--portrait` 或 `--landscape`。
 
 1. 在同一个 OBS 场景下直接放置两个浏览器源，尺寸分别为 1920×1080 和 1080×1920。场景和来源可以任意命名。两者都使用 `http://127.0.0.1:8765/`，勾选「关闭源时关闭浏览器」。请将两个源放在场景顶层，避免嵌套在组或子场景中。
 2. 在「工具 → WebSocket 服务器设置」启用服务器和身份验证。命令只连接本机，从 OBS 的配置读端口和密码。默认查找 `Program Files` 下的 `obs` 或 `obs-studio`。安装在其他位置时可用 `PUREYTB_OBS_EXE` 指定 `obs64.exe`。开启管理员模式时，启动可能需要确认 Windows 权限提示。
@@ -87,11 +105,14 @@ ytl check
 
 执行 `Remove-Item Env:PUREYTB_SCENE` 可恢复自动选择。
 
-### yt-dlp 代理和 Firefox 登录态
+### 代理和 YouTube 的 Firefox 登录态
 
-如果识别尺寸需要代理，在 `ytl.cmd` 同目录的 `.ytl-proxy` 文件里写一行 `http://127.0.0.1:7897`。该文件仅在本机使用，下一次命令立即生效。也可以在 PowerShell 中设置 `$env:PUREYTB_PROXY = "http://127.0.0.1:7897"` 覆盖文件，设为 `"system"` 恢复 yt-dlp 默认行为。
+需要代理时，在 `ytl.cmd` 同目录的 `.ytl-proxy` 文件里写一行 `http://127.0.0.1:7897`。该文件仅在本机使用。也可以在 PowerShell 中设置 `$env:PUREYTB_PROXY = "http://127.0.0.1:7897"` 覆盖文件，设为 `"system"` 恢复各工具默认行为。环境变量由进程启动时继承，改动后请在未推流时用 `ytl shutdown` 退出旧服务。
 
-这项设置只用于 yt-dlp 查询视频信息，不改变系统、OBS 或 B 站脚本的网络设置。终端会显示所选代理，超时、连接重置等错误会自动重试一次。单场视频可用 `ytl live 视频ID --preview --portrait` 或 `--landscape` 跳过识别。
+- **TwitCasting** 的直播查询、播放清单和分片都会使用上述代理。仅支持 HTTP(S) 代理，需要支持 [内置代理配置](https://nodejs.org/api/http.html#built-in-proxy-support) 的 Node.js 22.21+（22.x）或 24.5 及以上版本。TwitCasting 不使用 Firefox 登录态。
+- **YouTube** 的 `yt-dlp` 查询使用上述代理，终端会显示所选代理，超时、连接重置等错误会自动重试一次。单场视频可用 `ytl live 视频ID --preview --portrait` 或 `--landscape` 跳过识别。
+
+以上设置不改变系统、OBS 或 B 站脚本的网络设置。
 
 如果 YouTube 要求登录验证，可先在 Firefox 登录 YouTube，再执行 `ytl live 视频ID --preview --cookies-from-browser firefox`。在 `ytl.cmd` 同目录的 `.ytl-cookies-from-browser` 中写入一行 `firefox`，即可让本机后续的尺寸识别默认使用该选项。加 `--no-cookies-from-browser` 可单次禁用，删除该配置文件可取消默认设置。
 
@@ -99,7 +120,7 @@ ytl check
 
 ## 只使用播放器
 
-需要 Node.js 18+（用到内置 `fetch`）。
+YouTube 播放需要 Node.js 18+。TwitCasting 建议使用 Node.js 22.21+（22.x）或 24.5 及以上版本。
 
 1. 在 OBS 里添加「浏览器」源，URL 填：
 
@@ -148,11 +169,13 @@ ytl help                   帮助
 | `https://www.youtube.com/@频道名/live` | **频道直播间**，自动解析当前正在播的那场 |
 | `@频道名` | 同上，简写 |
 | `https://www.youtube.com/channel/UCxxxx/live` | 频道ID形式 |
+| `https://twitcasting.tv/c:example` | TwitCasting 主播当前的公开直播 |
+| `https://twitcasting.tv/c:example/movie/123456789` | TwitCasting 指定场次，也接受 `/twplayer/场次ID` |
 | `看这个 https://youtu.be/xxxxxxxxxxx 很精彩` | 文字里夹带的链接也能认出来 |
 
 贴错格式也不用担心：`ytl` 会告诉你它到底认出了什么、标题是什么。
 
-### 频道跟随（推荐给固定频道）
+### YouTube 频道跟随
 
 直接绑频道，而不是某一场直播：
 
@@ -227,11 +250,17 @@ server.js       本地控制服务：状态 + SSE 推送 + HTTP 接口
 ctrl.js         命令行入口（ytl 的实际实现）
 ytl.cmd         命令行包装（chcp 65001）
 serve.cmd       双击启动控制服务
-lib/yt.js       链接解析 / 频道直播解析 / 标题查询
+lib/target.js   识别平台和链接类型
+lib/yt.js       YouTube 链接解析 / 频道直播解析 / 标题查询
+lib/twitcasting.js  TwitCasting 场次查询和网络请求
+lib/tc-relay.js  预检新场次和切换播放会话
+lib/tc-hls.js   中转直播清单、分片及探测视频方向
+lib/settings.js  本地代理和配置读取
+vendor/         本地 HLS 播放器及许可
 lib/obs.js      OBS WebSocket 连接、启动和脚本注册
 lib/live.js     识别尺寸、调整场景、检查播放状态和推流状态
 lib/resize.js   临时停推、切换分辨率与恢复推流
-lib/end-check.js  核实同一场 YouTube 直播是否结束
+lib/end-check.js  核实同一场直播是否结束
 lib/auto-stop.js  监测本次推流并在确认结束后关播
 lib/scene.js    按播放器地址和尺寸查找 OBS 场景与浏览器源
 lib/bridge.js   将已确认的场景名传给 OBS 开播和关播脚本
@@ -252,6 +281,7 @@ server.log      后台服务的日志（自动生成，不入库）
 | `GET /api/off` | 关闭画面 |
 | `GET /api/events` | SSE 事件流，`{"type":"target","state":{...}}` |
 | `GET /api/resolve?q=...` | 只解析不切换，用来调试 |
+| `POST /api/twitcasting/prepare` | 预检 TwitCasting 当前直播并返回尺寸，保留原播放目标 |
 | `GET /api/health` | 存活检查 |
 | `GET /api/playback?size=1080x1920` | 当前目标的 OBS 播放回执，3 秒过期 |
 

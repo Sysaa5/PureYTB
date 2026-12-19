@@ -22,6 +22,7 @@ const { inspect } = require('./lib/scene');
 const { bridgeHotkey, requestPending } = require('./lib/bridge');
 const { armAutoStop } = require('./lib/auto-stop');
 const YT = require('./lib/yt');
+const { parseTarget } = require('./lib/target');
 
 // Windows 控制台默认代码页不是 UTF-8 时，中文会变成乱码；直接 node ctrl.js 运行时也修一下
 if (process.platform === 'win32' && process.stdout.isTTY && !process.env.PUREYTB_SKIP_CHCP) {
@@ -106,7 +107,8 @@ function printState(s) {
     say('当前状态: 无播放目标（黑屏）');
     return;
   }
-  const type = s.kind === 'channel' ? (s.follow ? '频道跟随' : '频道') : '单个视频';
+  const type = s.platform === 'twitcasting' ? `TwitCasting ${s.follow ? '主播主页' : '指定场次'} · ${s.uploaderId}` :
+    s.kind === 'channel' ? (s.follow ? '频道跟随' : '频道') : '单个视频';
   say(`当前目标: ${s.id || '（未开播）'}`);
   if (s.title) say(`标题    : ${s.title}${s.author ? '  —  ' + s.author : ''}`);
   say(`类型    : ${type}`);
@@ -142,18 +144,22 @@ function usage() {
   VIDEOID                    （11 位视频 ID）
   https://www.youtube.com/@频道名/live     （自动找该频道的当前直播，并持续跟随）
   @频道名
+  https://twitcasting.tv/主播ID             （当前公开直播，包括 c: 和 g: 前缀）
+  https://twitcasting.tv/主播ID/movie/场次ID （仅限指定的直播场次）
 
 示例:
   ytl live https://www.youtube.com/live/aBcDeFgHiJk
   ytl https://www.youtube.com/live/aBcDeFgHiJk
   ytl aBcDeFgHiJk
   ytl @somechannel/live
+  ytl live https://twitcasting.tv/c:example --auto-stop
   ytl stop
   ytl off
   ytl --port 8766 status
 
 方向识别失败时，单场链接可加 --portrait（竖屏）或 --landscape（横屏）。
-识别尺寸时可加 --cookies-from-browser firefox 使用 Firefox 登录态，或加 --no-cookies-from-browser 禁用。
+YouTube 可加 --cookies-from-browser firefox 使用 Firefox 登录态，或加 --no-cookies-from-browser 禁用。
+TwitCasting 通过 ffprobe 识别方向，也可手动指定方向。不读取浏览器登录态。
 用环境变量 PUREYTB_PORT 或 --port 指定端口（默认 8765，需与 OBS 浏览器源地址一致）。
 自动按地址和尺寸匹配 OBS 浏览器源。多个场景匹配时，可设置 PUREYTB_SCENE 指定场景名。
 同一场景下的「横屏字幕」「竖屏字幕」浏览器源会随画面自动显示或隐藏。
@@ -234,14 +240,25 @@ async function ensureServer() {
 
 async function setPlayer(input, probe) {
   const body = probe ? JSON.stringify({ target: input, probe }) : input;
-  const r = await api('/api/target', { method: 'POST', body, timeout: 20000 });
+  const r = await api('/api/target', { method: 'POST', body, timeout: 45000 });
   if (r.status !== 200 || !r.json?.ok) {
     throw new Error(`切换失败: ${r.json?.error || r.text || r.status}`);
   }
   const state = r.json.state;
-  if (probe && state.id !== probe.id) throw new Error('解析目标已改变，请重试。');
+  if (probe && (state.id !== probe.id || (state.platform ?? 'youtube') !== (probe.platform ?? 'youtube') ||
+      (probe.platform === 'twitcasting' && (state.uploaderId !== probe.uploaderId || state.streamSession !== probe.streamSession)))) {
+    throw new Error('解析目标已改变，请重试。');
+  }
   printState(state);
   return state;
+}
+
+async function prepareTwitCasting(target) {
+  const r = await api('/api/twitcasting/prepare', {
+    method: 'POST', timeout: 45000, body: JSON.stringify({ target: target.watchUrl, direction }),
+  });
+  if (!r.json?.ok) throw new Error(r.json?.error || '无法准备 TwitCasting 播放，请检查本地控制服务。');
+  return r.json.probe;
 }
 
 async function cmdSet(targetParts, live = false) {
@@ -252,9 +269,12 @@ async function cmdSet(targetParts, live = false) {
     throw new Error('用法：ytl live <链接或ID> [--preview | --auto-stop] [--portrait | --landscape]。含特殊字符的链接请加双引号。');
   }
   const input = targetParts.join(' ').trim();
-  const target = YT.parseTarget(input);
-  if (!target) throw new Error('请提供有效的 YouTube 链接、视频 ID 或频道。');
+  const target = parseTarget(input);
+  if (!target) throw new Error('请提供有效的 YouTube 视频 ID、频道或 TwitCasting 直播链接。');
+  const twit = target.platform === 'twitcasting';
   const up = await ensureServer();
+  if (twit && !up.twitcasting) throw new Error('请执行 ytl shutdown 关闭旧版服务，再重新执行此命令。');
+  if (twit && cookiesFromBrowser) say('TwitCasting 使用公开直播，不读取 Firefox 登录态。');
   let obs;
   try {
     obs = !live && typeof WebSocket === 'undefined' ? null : await OBS.open();
@@ -262,20 +282,22 @@ async function cmdSet(targetParts, live = false) {
     if (active && preview) throw new Error('OBS 正在推流，已取消预览，避免影响直播。');
     if (!live && !active) {
       if (autoStop !== undefined) throw new Error('未在推流。要开播并启用自动下播，请用 ytl live <链接> --auto-stop。');
-      await setPlayer(input);
+      await setPlayer(twit ? target.watchUrl : input);
       say('✔ 已切换播放器，未发起开播。');
       return;
     }
     const watch = autoStop ?? !!(active && up.autoStop?.enabled);
     if (!up.playback || (watch && !up.serverId)) throw new Error('请先执行 ytl shutdown 关闭旧版服务，再重新执行此命令。');
-    say(direction ? `使用指定方向「${direction}」。` : '正在识别 YouTube 视频尺寸…');
-    const probe = await Live.probeVideo(target, direction, { say, cookiesFromBrowser });
-    if (probe.width) say(`原视频 ${probe.width}×${probe.height}（${probe.direction}）`);
+    say(twit ? '正在核对 TwitCasting 直播场次和视频尺寸…' :
+      direction ? `使用指定方向「${direction}」。` : '正在识别 YouTube 视频尺寸…');
+    const probe = twit ? await prepareTwitCasting(target) : await Live.probeVideo(target, direction, { say, cookiesFromBrowser });
+    if (twit && direction) say(`使用指定方向「${direction}」。`);
+    else if (probe.width) say(`原视频 ${probe.width}×${probe.height}（${probe.direction}）`);
     if (!obs) obs = await OBS.open({ start: true, say });
     const { state, sceneName } = await Live.run({
       call: obs.call, api, say, base: BASE, direction: probe.direction, active,
       mode: preview ? 'preview' : live ? 'live' : 'switch',
-      select: () => setPlayer(input, probe), autoStop: watch,
+      select: () => setPlayer(twit ? target.watchUrl : input, probe), autoStop: watch,
     });
     if (watch) {
       const info = await armAutoStop({ port, serverId: up.serverId, health, sceneName, state, probe, cookiesFromBrowser });
@@ -310,9 +332,10 @@ async function cmdCheck() {
 function printMonitor(info) {
   const messages = {
     connecting: '正在连接 OBS',
-    waiting: '已启用，等待确认 YouTube 正在直播',
-    live: '已启用，确认 YouTube 正在直播',
-    unknown: '已启用，暂时无法核实 YouTube 状态，保持推流',
+    waiting: '已启用，等待确认源直播状态',
+    live: '已启用，已确认源直播在播',
+    unknown: '已启用，暂时无法核实源直播状态，保持推流',
+    changed: '已关闭，主播已切换场次，请重新指定直播链接',
     confirming: '已收到一次结束信号，正在等待复查',
     ignored: '已关闭，普通视频或回放不触发自动下播',
     stopping: '已确认直播结束，正在关播',
@@ -426,7 +449,7 @@ async function cmdOpen() {
 
 (async () => {
   try {
-    if (autoStop !== undefined && (preview || (CMD !== 'live' && !YT.parseTarget(args.join(' '))))) {
+    if (autoStop !== undefined && (preview || (CMD !== 'live' && !parseTarget(args.join(' '))))) {
       throw new Error('自动下播选项仅用于 ytl live <链接> 或直播中 ytl <链接> 换源，不能用于预览。');
     }
     switch (CMD) {
